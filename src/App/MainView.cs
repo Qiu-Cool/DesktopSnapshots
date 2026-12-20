@@ -98,7 +98,7 @@ sealed partial class MainView : Window
     public MainView(Store data)
     {
         store = data;
-        Title = "桌面快照 v0.9";
+        Title = "桌面快照 v0.10";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Width = Math.Min(1100, SystemParameters.WorkArea.Width);
         Height = Math.Min(770, SystemParameters.WorkArea.Height);
@@ -522,12 +522,14 @@ sealed partial class MainView : Window
         Lock(true, "正在读取各桌面的窗口…");
         try
         {
-            var choices = await Worker.Run(() =>
+            var (choices, localOnly) = await Worker.Run(() =>
             {
-                var items = Native.Scan(new Desktops());
+                var d = new Desktops();
+                if (original != null) d.Guard(original.Items.Select(i => i.Desktop));
+                var items = Native.Scan(d);
                 foreach (var i in items)
                     i.Icon = AppIcons.Read(i);
-                return items;
+                return (items, d.LocalOnly);
             });
             var browsers = choices.Where(i => i.IsBrowser).ToArray();
             foreach (var i in browsers)
@@ -568,7 +570,7 @@ sealed partial class MainView : Window
             // 旧版只有开关。原来开启截图的记录采用整屏，仍显示采集范围并允许更改。
             var capture = new ComboBox
             {
-                ItemsSource = new[] { "完整桌面（含任务栏和未勾选的可见内容）", "只截勾选窗口", "不保存截图", "逐桌面实拍（会切换并返回，含未勾选的可见内容）" },
+                ItemsSource = localOnly ? new[] { "当前桌面（兼容模式，含任务栏和未勾选内容）", "只截勾选窗口", "不保存截图" } : new[] { "完整桌面（含任务栏和未勾选的可见内容）", "只截勾选窗口", "不保存截图", "逐桌面实拍（会切换并返回，含未勾选的可见内容）" },
                 SelectedIndex = original == null ? 0 : original.Images.Count == 0 ? 2 :
                     original.Images.Any(p => p.Full || p.Note?.StartsWith("窗口截图") == true) ? 0 : 1,
                 FontSize = 13, Padding = new Thickness(6)
@@ -592,7 +594,7 @@ sealed partial class MainView : Window
             panel.Children.Add(Scroll(rows));
             foreach (var g in choices.GroupBy(i => i.Number).OrderBy(g => g.Key))
             {
-                rows.Children.Add(Space(Text("桌面 " + g.Key, 15, "#096B61", true), 10, 4));
+                rows.Children.Add(Space(Text(localOnly ? "兼容模式 · 仅当前桌面" : "桌面 " + g.Key, 15, "#096B61", true), 10, 4));
                 foreach (var i in g)
                 {
                     var cb = Choice(i);
@@ -690,6 +692,8 @@ sealed partial class MainView : Window
             await Worker.Run(() =>
             {
                 var desktops = new Desktops();
+                if (original != null) desktops.Guard(original.Items.Select(i => i.Desktop));
+                desktops.Guard(snap.Items.Select(i => i.Desktop));
                 var active = desktops.Active;
                 if (full && desktops.Of(ownerHandle) != active)
                     throw new Exception("当前桌面已切换，请重新保存");

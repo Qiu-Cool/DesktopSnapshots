@@ -47,7 +47,7 @@ sealed partial class MainView
         status.Text = store.Notice ?? "";
         if (!Desktops.Supported())
         {
-            status.Text = "当前系统仅支持查看快照。采集和恢复暂限 Windows 11 22621.1702。" + store.Notice;
+            status.Text = "采集和恢复需要 Windows 10 或 11 x64。" + store.Notice;
             add.IsEnabled = startup.IsEnabled = false;
             return;
         }
@@ -115,7 +115,12 @@ sealed partial class MainView
         {
             var copy = store.List().Single(s => s.Id == id);
             if (copy.Error != null || copy.Revision != current.Revision) throw new Exception("快照已变化，请重新打开。");
-            Remap(copy, await Worker.Run(() => new Desktops().Ids));
+            Remap(copy, await Worker.Run(() =>
+            {
+                var d = new Desktops();
+                if (d.LocalOnly) throw new Exception("兼容模式无法按编号重新关联桌面。");
+                return d.Ids;
+            }));
             store.Save(copy);
             if (current?.Id != id) Refresh(id);
             status.Text = "已按编号重新关联，请核对文件路径后点恢复。";

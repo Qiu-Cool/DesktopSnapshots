@@ -26,6 +26,8 @@ static class Native
     }
 
     [DllImport("user32")]
+    public static extern bool SetProcessDPIAware();
+    [DllImport("user32")]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("user32")]
     static extern bool EnumWindows(Callback cb, IntPtr arg);
@@ -166,7 +168,7 @@ static class Native
                 var item = new Item
                 {
                     Desktop = desk,
-                    Number = num,
+                    Number = d.LocalOnly ? d.LocalNumber : num,
                     H = h,
                     Pid = pid,
                     Z = z++

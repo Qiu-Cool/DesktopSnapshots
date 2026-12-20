@@ -11,7 +11,7 @@ body:
     attributes:
       label: 软件版本和 Windows 内部版本号
       description: 按 Win + R 输入 winver，只需抄录版本号。
-      placeholder: v0.9，Windows 11 x64 22621.1702
+      placeholder: v0.10，Windows 10 x64 19045 或 Windows 11 x64 26100
     validations:
       required: true
   - type: textarea

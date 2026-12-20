@@ -1,106 +1,232 @@
-// 桌面接口节选自 Markus Scholtes 的 VirtualDesktop 1.13，MIT 许可见随附文件。
 using System;
 using System.Linq;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
-[ComImport, Guid("6D5140C1-7436-11CE-8034-00AA006009FA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IShellServices
-{
-    [return: MarshalAs(UnmanagedType.IUnknown)]
-    object Query(ref Guid id, ref Guid iid);
-}
-
-[ComImport, Guid("A5CD92FF-29BE-454C-8D04-D82879FB3F1B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IPublicDesktop
-{
-    bool Current(IntPtr h);
-    Guid DesktopOf(IntPtr h);
-}
-
-[ComImport, Guid("536D3495-B208-4CC9-AE26-DE8111275BF8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IDesktop
-{
-    bool Visible(IntPtr view);
-    Guid Id();
-}
-
-[ComImport, Guid("92CA9DCD-5622-4BBA-A805-5E9F541BD8C9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IArray
-{
-    void Count(out int n);
-    void At(int i, ref Guid id, [MarshalAs(UnmanagedType.Interface)] out object o);
-}
-
-[ComImport, Guid("1841C6D7-4F9D-42C0-AF41-8747538F10E5"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IViews
-{
-    void All(out IntPtr a);
-    void Order(out IntPtr a);
-    void ById(string id, out IntPtr a);
-    void FromWindow(IntPtr h, out IntPtr view);
-}
-
-[ComImport, Guid("B2F925B9-5A0F-4D2E-9F4D-2B1507593C10"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IManager
-{
-    int Count(IntPtr mon);
-    void Move(IntPtr view, IDesktop d);
-    bool CanMove(IntPtr view);
-    IDesktop Current(IntPtr mon);
-    IArray AllCurrent();
-    void List(IntPtr mon, out IArray array);
-    [PreserveSig]
-    int Adjacent(IDesktop source, int direction, out IDesktop next);
-    void Switch(IntPtr mon, IDesktop target);
-}
-
 sealed class Desktops
 {
     readonly IPublicDesktop pub = (IPublicDesktop)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A")));
-    readonly IManager manager;
-    readonly IViews views;
-    readonly List<IDesktop> list = new();
-    public Guid[] Ids => list.Select(x => x.Id()).ToArray();
-    public Guid Active => manager.Current(IntPtr.Zero).Id();
+    delegate void ViewOf(IntPtr h, out IntPtr view);
+    readonly ViewOf viewOf;
+    static readonly Guid PinnedApp = new Guid("BB64D5B7-4DE3-4AB2-A87C-DB7601AEA7DC");
+    static readonly Guid PinnedWindow = new Guid("C2DDEA68-66F2-4CF9-8264-1BFD00FBBBAC");
+    internal static bool Ordinary(Guid id) => id != Guid.Empty && id != PinnedApp && id != PinnedWindow;
+    readonly Func<Guid> active;
+    readonly Action<Guid> change;
+    readonly Action<IntPtr, Guid> move;
+    public Guid[] Ids { get; }
+    public Guid Active => active();
+    public int LocalNumber { get; } = 1;
+    public bool LocalOnly => move == null;
+    public string Mode { get; }
+    internal enum Family { V10, V21, V22, V23, VModern }
 
-    public static bool Supported()
+    static int Build()
     {
         using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
-        return (string)key?.GetValue("CurrentBuild") == "22621" && Convert.ToInt32(key.GetValue("UBR")) == 1702;
+        return int.TryParse(key?.GetValue("CurrentBuild") as string, out int b) ? b : 0;
     }
 
-    public Desktops()
+    public static bool Supported() => Build() >= 10240 && Environment.Is64BitProcess;
+
+    // 每个候选都必须由系统明确返回对应的接口。共享标识的旧版只在已知构建分支启用。
+    internal static Family[] Candidates(int build) => build switch
     {
-        if (!Supported())
-            throw new NotSupportedException("系统版本有变化，需重新验证桌面接口。已停用采集和移动。");
-        var shell = (IShellServices)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("C2F03A33-21F5-47FA-B4BB-156362A2F239")));
+        >= 10240 and < 22000 => new[] { Family.V10 },
+        22000 => new[] { Family.V21 },
+        22621 => new[] { Family.VModern, Family.V23, Family.V22 },
+        22631 => new[] { Family.VModern, Family.V23 },
+        >= 22000 => new[] { Family.VModern },
+        _ => Array.Empty<Family>()
+    };
+
+    internal static bool Valid(Guid[] ids, int count, Guid current) =>
+        count > 0 && ids.Length == count && ids.All(Ordinary) &&
+        ids.Distinct().Count() == count && ids.Contains(current);
+
+    sealed class Access
+    {
+        public Guid[] Ids;
+        public Func<Guid> Active;
+        public Action<Guid> Switch;
+        public Action<IntPtr, Guid> Move;
+    }
+
+    static Access Bind<T>(IArray a, int count, Func<T, Guid> id, Func<Guid> current,
+        Func<IntPtr, bool> allowed, Action<IntPtr, T> place, Action<T> select)
+    {
+        a.Count(out var n);
+        if (n < 1 || n != count) throw new InvalidOperationException("桌面数量已变化");
+        var ids = new Guid[n];
+        var desktops = new T[n];
+        var iid = typeof(T).GUID;
+        for (int i = 0; i < n; i++)
+        {
+            a.At(i, ref iid, out var obj);
+            desktops[i] = (T)obj;
+            ids[i] = id(desktops[i]);
+        }
+        if (!Valid(ids, count, current())) throw new InvalidOperationException("桌面清单不完整");
+        T Target(Guid target)
+        {
+            int index = Array.IndexOf(ids, target);
+            if (index < 0) throw new Exception("桌面已不存在");
+            return desktops[index];
+        }
+        return new Access
+        {
+            Ids = ids, Active = current, Switch = target => select(Target(target)),
+            Move = (v, target) =>
+            {
+                if (!allowed(v)) throw new Exception("窗口不允许跨桌面移动");
+                place(v, Target(target));
+            }
+        };
+    }
+
+    static Access Open(Family family, IShellServices shell, out ViewOf viewOf)
+    {
         T Get<T>(Guid id)
         {
             var iid = typeof(T).GUID;
-            return (T)shell.Query(ref id, ref iid);
+            return (T)(shell.Query(ref id, ref iid) ?? throw new InvalidOperationException("桌面接口不可用"));
         }
-
-        manager = Get<IManager>(new Guid("C5E0CDCA-7B6E-41B2-9FC4-D93975CC467B"));
-        views = Get<IViews>(typeof(IViews).GUID);
-        manager.List(IntPtr.Zero, out var array);
-        array.Count(out var n);
-        var guid = typeof(IDesktop).GUID;
-        for (int i = 0; i < n; i++)
+        try { viewOf = Get<IViews>(typeof(IViews).GUID).FromWindow; }
+        catch (Exception ex) when (family == Family.V10 && ex.HResult == unchecked((int)0x80004002))
         {
-            array.At(i, ref guid, out var d);
-            list.Add((IDesktop)d);
+            viewOf = Get<IViews1607>(typeof(IViews1607).GUID).FromWindow;
         }
+        var service = new Guid("C5E0CDCA-7B6E-41B2-9FC4-D93975CC467B");
+        switch (family)
+        {
+            case Family.V10:
+            {
+                var m = Get<IManager10>(service);
+                m.List(out var a);
+                return Bind<IDesktop10>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
+                    m.CanMove, m.Move, x => m.Switch(x));
+            }
+            case Family.V21:
+            {
+                var m = Get<IManager21>(service);
+                m.List(IntPtr.Zero, out var a);
+                return Bind<IDesktopEarly>(a, m.Count(IntPtr.Zero), x => x.Id(), () => m.Current(IntPtr.Zero).Id(),
+                    m.CanMove, m.Move, x => m.Switch(IntPtr.Zero, x));
+            }
+            case Family.V22:
+            {
+                var m = Get<IManager22>(service);
+                m.List(IntPtr.Zero, out var a);
+                return Bind<IDesktopEarly>(a, m.Count(IntPtr.Zero), x => x.Id(), () => m.Current(IntPtr.Zero).Id(),
+                    m.CanMove, m.Move, x => m.Switch(IntPtr.Zero, x));
+            }
+            case Family.V23:
+            {
+                var m = Get<IManager23>(service);
+                m.List(out var a);
+                return Bind<IDesktopModern>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
+                    m.CanMove, m.Move, x => m.Switch(x));
+            }
+            case Family.VModern:
+            {
+                var m = Get<IManagerModern>(service);
+                m.List(out var a);
+                return Bind<IDesktopModern>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
+                    m.CanMove, m.Move, x => m.Switch(x));
+            }
+            default: throw new NotSupportedException();
+        }
+    }
 
-        if (n == 0 || Ids.Distinct().Count() != n || !Ids.Contains(Active))
-            throw new Exception("桌面清单不完整。");
+    public Desktops() : this(false) { }
+
+    internal Desktops(bool publicOnly)
+    {
+        var build = Build();
+        if (build < 10240) throw new NotSupportedException("需要 Windows 10 或 11 x64");
+        if (!publicOnly)
+        {
+            try
+            {
+                var shell = (IShellServices)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("C2F03A33-21F5-47FA-B4BB-156362A2F239")));
+                foreach (var family in Candidates(build))
+                {
+                    Access access;
+                    try { access = Open(family, shell, out viewOf); }
+                    catch (Exception ex) when (ex.HResult == unchecked((int)0x80004002)) { continue; }
+                    Ids = access.Ids;
+                    active = access.Active;
+                    change = access.Switch;
+                    move = access.Move;
+                    Mode = "多桌面 " + family;
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is COMException || ex is InvalidCastException ||
+                ex is InvalidOperationException || ex is UnauthorizedAccessException)
+            {
+                // Explorer 服务重启或清单不一致时，不再调用写接口。
+            }
+        }
+        active = CurrentFromWindows;
+        Ids = new[] { Active };
+        LocalNumber = ReadNumber(Ids[0]);
+        Mode = "兼容模式，仅当前桌面";
+    }
+
+    // 注册表只提供显示序号，归属和写操作始终以接口返回的标识为准。
+    static int ReadNumber(Guid id)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops");
+            if (key?.GetValue("VirtualDesktopIDs") is byte[] data && data.Length % 16 == 0)
+            {
+                var bytes = new byte[16];
+                for (int i = 0; i < data.Length; i += 16)
+                {
+                    Array.Copy(data, i, bytes, 0, 16);
+                    if (new Guid(bytes) == id) return 1 + i / 16;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException || ex is System.IO.IOException || ex is System.Security.SecurityException) { }
+        return 1;
+    }
+
+    Guid CurrentFromWindows()
+    {
+        foreach (var h in Native.Order())
+        {
+            if (!Native.Visible(h)) continue;
+            try
+            {
+                if (!pub.Current(h)) continue;
+                var id = Of(h);
+                if (Ordinary(id) && pub.Current(h)) return id;
+            }
+            catch (Exception ex) when (ex is COMException || ex is ArgumentException || ex is UnauthorizedAccessException) { }
+        }
+        throw new Exception("无法确定当前虚拟桌面，请先打开一个普通窗口再重试。");
+    }
+
+    internal static void CheckLocal(Guid current, IEnumerable<Guid> targets)
+    {
+        if (current == Guid.Empty || targets.Any(id => id != current))
+            throw new Exception("兼容模式仅支持当前桌面，已停止处理其他桌面的快照。");
+    }
+
+    public void Guard(IEnumerable<Guid> targets)
+    {
+        if (!LocalOnly) return;
+        CheckLocal(Active, targets.Concat(Ids));
     }
 
     public void SwitchTo(Guid target)
     {
-        var desktop = list.Single(x => x.Id() == target);
-        manager.Switch(IntPtr.Zero, desktop);
+        if (LocalOnly) throw new Exception("兼容模式无法切换桌面");
+        change(target);
         for (int n = 0; n < 40 && Active != target; n++)
             System.Threading.Thread.Sleep(50);
         if (Active != target) throw new Exception("未能切到目标桌面");
@@ -110,25 +236,14 @@ sealed class Desktops
     public Guid Of(IntPtr h) => pub.DesktopOf(h);
     public void Place(IntPtr h, Guid target)
     {
-        var d = list.FirstOrDefault(x => x.Id() == target) ?? throw new Exception("桌面已不存在");
-        if (Of(h) == target)
-            return;
-        views.FromWindow(h, out var v);
-        if (v == IntPtr.Zero)
-            throw new Exception("无法获取窗口");
-        try
-        {
-            if (!manager.CanMove(v))
-                throw new Exception("窗口不允许跨桌面移动");
-            manager.Move(v, d);
-        }
-        finally
-        {
-            Marshal.Release(v);
-        }
-
-        if (Of(h) != target)
-            throw new Exception("桌面归属校验失败");
+        Guard(new[] { target });
+        if (Of(h) == target) return;
+        if (LocalOnly) throw new Exception("兼容模式无法跨桌面移动窗口");
+        viewOf(h, out var v);
+        if (v == IntPtr.Zero) throw new Exception("无法获取窗口");
+        try { move(v, target); }
+        finally { Marshal.Release(v); }
+        if (Of(h) != target) throw new Exception("桌面归属校验失败");
     }
 }
 

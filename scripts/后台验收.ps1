@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 & (Join-Path $PSScriptRoot '构建.ps1')
 $modes=@('check')
-if($只读探测){$modes+='probe'}
+if($只读探测){$modes+=@('desktops','probe')}
 foreach($mode in $modes){
  $p=Start-Process -FilePath (Join-Path $root 'dist\桌面快照.exe') -ArgumentList "--$mode" -WindowStyle Hidden -PassThru
  if(!$p.WaitForExit(30000)){throw "后台验证超时 $mode"}

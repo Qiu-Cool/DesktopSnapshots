@@ -4,11 +4,11 @@
 
 把多个虚拟桌面的文件夹、文档、应用和窗口布局存成一份快照。回来继续工作时，选一份快照恢复，或让软件启动后自动恢复。
 
-> **v0.9 绿色预览版只在 Windows 11 x64 22621.1702 启用采集和恢复。** 按 Win + R 输入 `winver` 查看系统内部版本。其他版本仅供浏览已有记录。请勿为了使用本工具降级系统。
+> **v0.10 绿色预览版适用于 Windows 10 / 11 x64。** 启动采集或恢复时自动识别虚拟桌面接口。接口不可用时进入兼容模式，只能保存和恢复当前桌面，不能覆盖跨桌面记录。已在 Windows 11 22621.1702 只读核对桌面，Windows 10 和其他 Windows 11 版本仍待真机验证。
 
 ## 下载与使用
 
-1. 打开仓库右侧 **Releases**，展开 v0.9 的 **Assets**，下载 `DesktopSnapshots-v0.9-win-x64.zip`。标有 Source code 的压缩包供开发使用。
+1. 打开仓库右侧 **Releases**，展开 v0.10 的 **Assets**，下载 `DesktopSnapshots-v0.10-win-x64.zip`。标有 Source code 的压缩包供开发使用。
 2. 完整解压到有写入权限的文件夹，双击 **桌面快照.exe**。无需安装，无开机启动项。运行需要 .NET Framework 4.8。
 3. 摆好窗口，点 **新建快照**。默认勾选可识别的窗口。完整桌面截图可能包含未勾选窗口、聊天和任务栏，可以改成只截勾选窗口或关闭截图。
 4. 选中快照，点 **恢复**。软件优先复用匹配的窗口，再尝试打开缺失项。只支持复用的应用需要自己先启动。
@@ -39,4 +39,4 @@ pwsh -NoProfile -File .\scripts\后台验收.ps1
 pwsh -NoProfile -File .\scripts\打包.ps1
 ```
 
-第一步构建并用虚构数据执行后台回归，第二步生成绿色包和 SHA-256 文件。产物在 dist，测试数据在 .local。桌面接口节选自 Markus Scholtes 的 VirtualDesktop 1.13，详见[第三方许可](docs/许可/VirtualDesktop-1.13.txt)。
+第一步构建并用虚构数据执行后台回归，第二步生成绿色包和 SHA-256 文件。产物在 dist，测试数据在 .local。桌面接口节选自 Markus Scholtes 的 [VirtualDesktop](https://github.com/MScholtes/VirtualDesktop) 1.13、1.16 和 1.21，详见[第三方许可](docs/许可/VirtualDesktop-1.13.txt)。

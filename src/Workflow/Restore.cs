@@ -82,6 +82,7 @@ static class Restore
     {
         s.Validate();
         var d = new Desktops();
+        d.Guard(s.Items.Select(i => i.Desktop));
         var ids = d.Ids;
         var result = new Outcome();
         bool MixedLayout(Item i) => i.IsBrowser && !i.HasUrls && s.Items.Any(x => x.HasUrls && i.Same(x));
@@ -144,6 +145,7 @@ static class Restore
                 if (stop.IsCancellationRequested)
                     throw new Exception("已停止");
                 if (!item.CanOpen) throw new Exception("此目标仅支持复用");
+                d.Guard(new[] { item.Desktop });
                 visit?.Enter(item.Desktop);
                 if (stop.IsCancellationRequested) throw new Exception("已停止");
                 if (item.IsFolder && waitingFolders.Contains(item.Path))
@@ -251,6 +253,7 @@ static class Restore
                     continue;
                 try
                 {
+                    d.Guard(new[] { i.Desktop });
                     if (front != IntPtr.Zero && Native.Order().IndexOf(v.H) < Native.Order().IndexOf(front))
                         Native.Stack(v.H, front);
                     front = v.H;

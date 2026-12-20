@@ -5,7 +5,7 @@ using System.Windows;
 using System.Threading;
 using System.Runtime.InteropServices;
 
-[assembly: System.Reflection.AssemblyVersion("0.9.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.10.0.0")]
 [assembly: System.Reflection.AssemblyProduct("桌面快照")]
 [assembly: System.Reflection.AssemblyTitle("桌面快照")]
 
@@ -17,12 +17,18 @@ static class Program
     static int Main(string[] args)
     {
         SetErrorMode(3);
-        Native.SetProcessDpiAwarenessContext(new IntPtr(-4));
+        try
+        {
+            if (!Native.SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                Native.SetProcessDpiAwarenessContext(new IntPtr(-3));
+        }
+        catch (EntryPointNotFoundException) { Native.SetProcessDPIAware(); }
         bool updating = args.Length == 1 && args[0] == "--updated";
         if (args.Length > 0 && !updating)
         {
             if (args.Length != 1 || !new[]
             {
+                "--desktops",
                 "--probe",
                 "--preview-probe",
                 "--tabs-check",
@@ -40,11 +46,27 @@ static class Program
             try
             {
                 string result;
-                if (args[0] == "--probe" || args[0] == "--preview-probe")
+                if (args[0] == "--desktops")
+                {
+                    var d = new Desktops();
+                    var local = new Desktops(true);
+                    var id = local.Active;
+                    if (d.Active != id || !d.Ids.Contains(id) || local.Ids.Single() != id)
+                        throw new Exception("两种方式读取的当前桌面不一致");
+                    result = d.Mode + "，桌面数 " + d.Ids.Length + "，兼容模式归属一致。";
+                }
+                else if (args[0] == "--probe" || args[0] == "--preview-probe")
                 {
                     var d = new Desktops();
                     var items = Native.Scan(d);
-                    result = "实际桌面 " + d.Ids.Length + "，当前序号 " + (Array.IndexOf(d.Ids, d.Active) + 1) + "，可见候选总数 " + items.Count + "\n" + string.Join("\n", items.GroupBy(i => i.Number).Select(g => "桌面 " + g.Key + "　" + string.Join("，", g.GroupBy(i => i.IsBrowser || i.IsWeChat ? i.Label : i.Type).Select(b => b.Key + " " + b.Count()))));
+                    result = d.Mode + "，实际桌面 " + d.Ids.Length + "，当前序号 " + (Array.IndexOf(d.Ids, d.Active) + 1) + "，可见候选总数 " + items.Count + "\n" + string.Join("\n", items.GroupBy(i => i.Number).Select(g => "桌面 " + g.Key + "　" + string.Join("，", g.GroupBy(i => i.IsBrowser || i.IsWeChat ? i.Label : i.Type).Select(b => b.Key + " " + b.Count()))));
+                    if (args[0] == "--probe")
+                    {
+                        var local = new Desktops(true);
+                        var subset = Native.Scan(local, readPosition: false);
+                        if (subset.Any(i => i.Desktop != local.Ids.Single())) throw new Exception("兼容模式混入其他桌面");
+                        result += "\n兼容模式仅当前桌面，候选 " + subset.Count + "，桌面序号 " + local.LocalNumber;
+                    }
                     foreach (var id in new[] { "Weixin", "有道云笔记" }.Concat(Browsers.Ids))
                         result += "\n" + id + " 安装路径可用 " + File.Exists(Adapters.Installed(new Item { Type = "应用", Path = id }));
                     result += "\n微信进程存在 " + WeChat.Running() + "，托盘入口 " + WeChat.Owners().Length;
