@@ -1,0 +1,19 @@
+name: 提出建议
+description: 希望新增的功能或支持的应用
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: situation
+    attributes:
+      label: 你在做什么，哪一步最麻烦？
+      description: 内容公开，请勿提交真实文件路径、网址、快照或私人截图。
+    validations:
+      required: true
+  - type: textarea
+    id: request
+    attributes:
+      label: 希望软件怎样处理？
+      placeholder: 希望保存后能单独改名，方便按项目查找。
+    validations:
+      required: true

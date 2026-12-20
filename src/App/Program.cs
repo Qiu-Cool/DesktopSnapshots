@@ -1,0 +1,113 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Windows;
+using System.Threading;
+using System.Runtime.InteropServices;
+
+[assembly: System.Reflection.AssemblyVersion("0.9.0.0")]
+[assembly: System.Reflection.AssemblyProduct("桌面快照")]
+[assembly: System.Reflection.AssemblyTitle("桌面快照")]
+
+static class Program
+{
+    [DllImport("kernel32.dll")]
+    static extern uint SetErrorMode(uint flags);
+    [STAThread]
+    static int Main(string[] args)
+    {
+        SetErrorMode(3);
+        Native.SetProcessDpiAwarenessContext(new IntPtr(-4));
+        bool updating = args.Length == 1 && args[0] == "--updated";
+        if (args.Length > 0 && !updating)
+        {
+            if (args.Length != 1 || !new[]
+            {
+                "--probe",
+                "--preview-probe",
+                "--tabs-check",
+                "--auto-check",
+                "--multi-check",
+                "--office-check",
+                "--check",
+                "--p1",
+                "--fixture"
+            }.Contains(args[0]))
+                return 2;
+            var dir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"..\.local\验证"));
+            Directory.CreateDirectory(dir);
+            var log = Path.Combine(dir, args[0].Substring(2) + ".txt");
+            try
+            {
+                string result;
+                if (args[0] == "--probe" || args[0] == "--preview-probe")
+                {
+                    var d = new Desktops();
+                    var items = Native.Scan(d);
+                    result = "实际桌面 " + d.Ids.Length + "，当前序号 " + (Array.IndexOf(d.Ids, d.Active) + 1) + "，可见候选总数 " + items.Count + "\n" + string.Join("\n", items.GroupBy(i => i.Number).Select(g => "桌面 " + g.Key + "　" + string.Join("，", g.GroupBy(i => i.IsBrowser || i.IsWeChat ? i.Label : i.Type).Select(b => b.Key + " " + b.Count()))));
+                    foreach (var id in new[] { "Weixin", "有道云笔记" }.Concat(Browsers.Ids))
+                        result += "\n" + id + " 安装路径可用 " + File.Exists(Adapters.Installed(new Item { Type = "应用", Path = id }));
+                    result += "\n微信进程存在 " + WeChat.Running() + "，托盘入口 " + WeChat.Owners().Length;
+                    result += "，系统托盘按钮 " + WeChat.Owners().Count(h => WeChat.TrayButton(h));
+                    result += "，隐藏主窗 " + WeChat.Mains().Count(i => !Native.Visible(i.H));
+                    result += "\n可定位 Word " + items.Count(i => i.WordPage > 0) + "，Excel " + items.Count(i => i.SheetName != null);
+                    result += "\n可定位幻灯片 " + items.Count(i => i.Type == "PPT" && i.SlideId > 0 && i.SlideNumber > 0);
+                    if (args[0] == "--preview-probe")
+                        foreach (var i in items.Where(i => i.IsWeChat || i.Type == "Codex"))
+                        {
+                            if (i.IsWeChat && i.Mode != "最小化")
+                            {
+                                var blank = Previews.WeChatBlank(i);
+                                result += "\n微信 " + i.Mode + (blank == true ? " 检出空框" : blank == false ? " 有内容" : " 取图未能核验");
+                                continue;
+                            }
+                            using var pic = i.Mode == "最小化" ? null : Previews.Timed(i);
+                            result += "\n" + i.Label + " " + i.Mode + " 可取图 " + (pic != null);
+                        }
+                }
+                else
+                    result = Checks.Run(args[0], dir);
+                File.WriteAllText(log, result);
+                return 0;
+            }
+            catch (Exception e)
+            {
+                File.WriteAllText(log, e.ToString());
+                return 1;
+            }
+        }
+
+        try
+        {
+            using var single = new Mutex(true, @"Local\DesktopSnapshots-9D41D", out var first);
+            if (!first)
+            {
+                if (updating) return 3;
+                MessageBox.Show("工具已在运行，请使用原窗口。", "桌面快照");
+                return 0;
+            }
+
+            var app = new Application();
+            var home = AppDomain.CurrentDomain.BaseDirectory;
+            var pair = Path.Combine(Browsers.Folder, "pair.js");
+            if (Directory.Exists(Browsers.Folder) && !File.Exists(pair))
+                Portable.Write(pair, System.Text.Encoding.UTF8.GetBytes("const pairKey = '" +
+                    Convert.ToBase64String(Portable.Random(32)) + "';"));
+            var store = Store.OpenFolder(home, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopSnapshots"));
+            var view = new MainView(store);
+            view.PrepareStartup(updating);
+            if (updating)
+            {
+                view.ShowActivated = false;
+                view.WindowState = WindowState.Minimized;
+            }
+            return app.Run(view);
+        }
+        catch (Exception e)
+        {
+            if (!updating) MessageBox.Show(e.Message + "\n请将程序完整解压到有写入权限的文件夹。", "桌面快照");
+            return 1;
+        }
+    }
+
+}

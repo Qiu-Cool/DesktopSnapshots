@@ -1,0 +1,259 @@
+using System;
+using System.IO;
+using System.Drawing;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.Serialization;
+
+[DataContract]
+class Item
+{
+    [DataMember]
+    public Guid Desktop;
+    [DataMember]
+    public int Number, Z;
+    [DataMember]
+    public string Type, Path, Mode;
+    [DataMember]
+    public Rectangle Rect, Normal, WorkArea;
+    [DataMember]
+    public string Display;
+    [DataMember(EmitDefaultValue = false)]
+    public string[] Urls;
+    public bool IsBrowser => Type == "应用" && Browsers.Supports(Path);
+    public bool IsWeChat => Type == "应用" && (string.Equals(Path, "Weixin", StringComparison.OrdinalIgnoreCase) || string.Equals(Path, "WeChat", StringComparison.OrdinalIgnoreCase));
+    public bool HasUrls => IsBrowser && Urls?.Length > 0;
+    [DataMember(EmitDefaultValue = false)]
+    public byte[] Icon;
+    [DataMember(EmitDefaultValue = false)]
+    public int SlideId, SlideNumber;
+    [DataMember(EmitDefaultValue = false)]
+    public int WordPage;
+    [DataMember(EmitDefaultValue = false)]
+    public string SheetName;
+    public string Position => Type == "Excel" ? SheetName :
+        Type == "Word" && WordPage > 0 ? "第 " + WordPage + " 页" :
+        Type == "PPT" && SlideNumber > 0 ? "第 " + SlideNumber + " 页" : null;
+    [DataMember(EmitDefaultValue = false)]
+    public string Thumbnail, WindowToken;
+    public bool IsYoudao => Type == "应用" && Path == "有道云笔记";
+    public bool IsFolder => Type == "文件夹";
+    public bool IsCockpit => Type == "应用" && string.Equals(Path, "cockpit-tools", StringComparison.OrdinalIgnoreCase);
+    public string WebNotice;
+    public string Hint => IsBrowser ? (WebNotice ?? (HasUrls ? Urls.Length + " 个网址" : "仅窗口，未保存网址")) : IsWeChat ? "仅恢复主窗口" : CanOpen ? "" : "仅复用";
+    public string Caption => Label + (Hint.Length > 0 ? "   · " + Hint : "");
+    public IntPtr H;
+    public int Pid;
+    public Rectangle? Expected;
+    public string Key => Type + "|" + Path;
+    public string Label => IsBrowser ? Browsers.Name(Path) : IsWeChat ? "微信" : System.IO.Path.GetFileName(Path.TrimEnd('\\'))is string s && s.Length > 0 ? s : Path;
+
+    public bool Same(Item b) => (IsWeChat && b.IsWeChat) || string.Equals(Key, b.Key, StringComparison.OrdinalIgnoreCase);
+    public bool CanOpen => IsYoudao || IsCockpit || IsWeChat || IsBrowser || IsFolder || Type == "Word" || Type == "Excel" || Type == "PPT" || Type == "Codex";
+    public string Detail => "桌面 " + Number + "    " + Type + "    " + Path + (CanOpen ? "" : "    · 仅复用");
+}
+
+[DataContract]
+class Preview
+{
+    [DataMember]
+    public Guid Desktop;
+    // 旧快照的图像是 JSON 数字数组。全屏 PNG 改用紧凑字符串，避免逐像素解析大数组。
+    [DataMember(Name = "Image", EmitDefaultValue = false)]
+    byte[] LegacyImage { get => Full ? null : Image; set => Image = value; }
+    [DataMember(EmitDefaultValue = false)]
+    string Png
+    {
+        get => Full && Image != null ? Convert.ToBase64String(Image) : null;
+        set => Image = value == null ? null : Convert.FromBase64String(value);
+    }
+    public byte[] Image;
+    [DataMember]
+    public string Note;
+    [DataMember(EmitDefaultValue = false)]
+    public bool Full, Composite, Individual;
+}
+
+[DataContract]
+class Snapshot
+{
+    [DataMember]
+    public Guid Id = Guid.NewGuid();
+    [DataMember]
+    public int Version = 1, Revision;
+    [DataMember]
+    public string Name;
+    [DataMember]
+    public List<Item> Items = new();
+    [DataMember]
+    public DateTime Saved;
+    [DataMember]
+    public List<Preview> Images = new();
+    public IEnumerable<IGrouping<Guid, Item>> Groups => Items.GroupBy(i => i.Desktop).OrderBy(g => g.First().Number);
+    public string Info => Groups.Count() + " 个桌面 · " + Items.Count + " 个窗口";
+
+    public string Error;
+    public void Validate()
+    {
+        if (Version != 1 || Id == Guid.Empty || string.IsNullOrWhiteSpace(Name) || Items == null || Items.Count < 1 || Items.Count > 512)
+            throw new Exception("快照损坏或版本不支持");
+        foreach (var i in Items)
+            if (i.Desktop == Guid.Empty || i.Number < 1 || string.IsNullOrEmpty(i.Path) || i.Normal.Width <= 0 || i.Normal.Height <= 0 ||
+                (i.Urls != null && (!i.IsBrowser || i.Urls.Any(u => !Plan.SafeUrl(u)))))
+                throw new Exception("无效窗口数据");
+        Images ??= new();
+    }
+}
+
+static class Plan
+{
+    public static bool SafeUrl(string value) =>
+        !string.IsNullOrEmpty(value) && value.Length <= 31000 &&
+        !value.Any(c => char.IsControl(c) || char.IsWhiteSpace(c) || c == '"' || c == '\\') &&
+        Uri.TryCreate(value, UriKind.Absolute, out var u) &&
+        (u.Scheme == "https" || u.Scheme == "http") && u.Host.Length > 0 && u.UserInfo.Length == 0;
+
+    public static string NewName(DateTime local, IEnumerable<string> names)
+    {
+        string stem = local.ToString("MM月dd日 HH':'mm", System.Globalization.CultureInfo.InvariantCulture);
+        var taken = new HashSet<string>(names);
+        var name = stem;
+        for (int n = 2; taken.Contains(name); n++)
+            name = stem + " (" + n + ")";
+        return name;
+    }
+
+    // 标签移动不影响复用。重复网址仍按次数比较，路径和查询串区分大小写。
+    public static bool SameResource(Item saved, Item live)
+    {
+        if (!saved.Same(live))
+            return false;
+        if (!saved.HasUrls)
+            return true;
+        if (!live.HasUrls || saved.Urls.Length != live.Urls.Length)
+            return false;
+        return saved.Urls.OrderBy(u => u, StringComparer.Ordinal)
+            .SequenceEqual(live.Urls.OrderBy(u => u, StringComparer.Ordinal));
+    }
+
+    public static bool Selectable(Item item) => item.Type != "未识别";
+
+    public static bool Duplicate(Item item, IEnumerable<Item> saved) =>
+        saved.Count(x => x.HasUrls == item.HasUrls && SameResource(item, x)) > 1;
+
+    // 新快照优先锁定仍然存活的原窗。旧记录只描述布局，按桌面、状态、矩形分配。
+    public static Dictionary<Item, Item> CodexWindows(IEnumerable<Item> saved, IEnumerable<Item> live)
+    {
+        return PairWindows(saved.Where(i => i.Type == "Codex"), live.Where(i => i.Type == "Codex"));
+    }
+
+    public static Item FolderWindow(Item item, IEnumerable<Item> pending, IEnumerable<Item> available)
+    {
+        var needs = pending.Where(item.Same).ToList();
+        var candidates = available.Where(item.Same).ToList();
+        var pairs = PairWindows(needs, candidates);
+        if (pairs.TryGetValue(item, out var existing)) return existing;
+        if (pairs.Count < candidates.Count)
+            throw new Exception("同路径的文件夹窗口过多，无法确定要移动哪一扇");
+        return null;
+    }
+
+    public static Item NewFolder(Item item, IEnumerable<Item> live, HashSet<IntPtr> before) =>
+        Match(item, live.Where(x => !before.Contains(x.H)));
+
+    static Dictionary<Item, Item> PairWindows(IEnumerable<Item> saved, IEnumerable<Item> live)
+    {
+        var needs = saved.OrderBy(i => i.Z).ToList();
+        var available = live.OrderBy(i => i.Z).ToList();
+        var result = new Dictionary<Item, Item>();
+        void Pair(Item i, Item v)
+        {
+            result.Add(i, v);
+            needs.Remove(i);
+            available.Remove(v);
+        }
+        foreach (var i in needs.ToArray())
+        {
+            var exact = available.FirstOrDefault(v => i.WindowToken != null && i.WindowToken == v.WindowToken);
+            if (exact != null) Pair(i, exact);
+        }
+        while (needs.Count > 0 && available.Count > 0)
+        {
+            var choices = from i in needs from v in available
+                          where available.Count <= needs.Count ||
+                              (i.Desktop == v.Desktop && i.Mode == v.Mode && i.Normal == v.Normal)
+                          orderby i.Desktop != v.Desktop, i.Mode != v.Mode,
+                              Math.Abs((long)i.Normal.X - v.Normal.X) + Math.Abs((long)i.Normal.Y - v.Normal.Y) +
+                              Math.Abs((long)i.Normal.Width - v.Normal.Width) + Math.Abs((long)i.Normal.Height - v.Normal.Height)
+                          select (i, v);
+            var best = choices.FirstOrDefault();
+            if (best.i == null || (available.Count > needs.Count && choices.Count(x => x.i == best.i) > 1)) break;
+            Pair(best.i, best.v);
+        }
+        return result;
+    }
+
+    // 混合快照中先核对已分配的网址窗，再考虑唯一一个没有可保存网址的窗口。
+    public static Item MatchLayout(Item layout, Item[] pages, Dictionary<Item, Item> assigned, List<Item> live)
+    {
+        var remaining = live.Where(layout.Same).ToList();
+        foreach (var page in pages)
+        {
+            if (!assigned.TryGetValue(page, out var previous) ||
+                remaining.RemoveAll(x => x.H == previous.H && x.Pid == previous.Pid && SameResource(page, x)) != 1)
+                throw new Exception("同一浏览器的网址窗口尚未核实，已跳过仅布局窗口");
+        }
+        if (remaining.Any(x => x.Urls == null || x.HasUrls))
+            throw new Exception("剩余窗口有其他网页或无法核对，已跳过仅布局窗口");
+        return Match(layout, remaining);
+    }
+
+    public static Rectangle Fit(Rectangle r, Rectangle from, Rectangle to)
+    {
+        if (from.Width <= 0 || from.Height <= 0 || from == to)
+            return r;
+        double sx = to.Width / (double)from.Width, sy = to.Height / (double)from.Height;
+        var w = Math.Min(to.Width, Math.Max(80, (int)Math.Round(r.Width * sx)));
+        var h = Math.Min(to.Height, Math.Max(60, (int)Math.Round(r.Height * sy)));
+        var x = to.Left + (int)Math.Round((r.Left - from.Left) * sx);
+        var y = to.Top + (int)Math.Round((r.Top - from.Top) * sy);
+        return new Rectangle(Math.Max(to.Left, Math.Min(x, to.Right - w)), Math.Max(to.Top, Math.Min(y, to.Bottom - h)), w, h);
+    }
+
+    public static Item Match(Item saved, IEnumerable<Item> available)
+    {
+        var found = available.Where(x => SameResource(saved, x)).ToArray();
+        if (found.Length > 1)
+            throw new Exception("多个同名候选，跳过以免误移");
+        return found.SingleOrDefault();
+    }
+
+    public static string Diff(Snapshot old, List<Item> items)
+    {
+        var left = old.Items.ToList();
+        var add = new List<string>();
+        var changed = new List<string>();
+        var tabs = new List<string>();
+        foreach (var i in items.OrderByDescending(x => x.HasUrls))
+        {
+            var was = left.FirstOrDefault(x => x.HasUrls == i.HasUrls && SameResource(i, x)) ??
+                left.FirstOrDefault(x => x.HasUrls == i.HasUrls && i.Same(x)) ?? left.FirstOrDefault(i.Same);
+            if (was == null)
+                add.Add(i.Label);
+            else
+            {
+                left.Remove(was);
+                if (i.Position != was.Position || i.SlideId != was.SlideId)
+                    changed.Add(i.Label + " " + (i.Position ?? "仅文件"));
+                if (i.IsBrowser && !(was.Urls ?? Array.Empty<string>()).SequenceEqual(i.Urls ?? Array.Empty<string>()))
+                    tabs.Add($"{i.Label} 桌面 {i.Number}，{was.Urls?.Length ?? 0} → {i.Urls?.Length ?? 0} 个网址");
+                if (i.Rect != was.Rect || i.Desktop != was.Desktop || i.Mode != was.Mode || i.Normal != was.Normal)
+                    changed.Add(i.Label);
+            }
+        }
+
+        string Names(IEnumerable<string> names) => string.Join("、", names.DefaultIfEmpty("无"));
+        return "新增　" + Names(add) + "\n移出　" + Names(left.Select(x => x.Label)) + "\n布局变化　" + Names(changed) +
+            (tabs.Count == 0 ? "" : "\n浏览器标签变化　" + Names(tabs));
+    }
+}

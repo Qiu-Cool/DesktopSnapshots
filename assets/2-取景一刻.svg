@@ -1,0 +1,2 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="512" height="512"><rect x="2" y="2" width="96" height="96" rx="23" fill="#096B61"/><path d="M20 36V25Q20 20 25 20H36M64 20H75Q80 20 80 25V36M80 64V75Q80 80 75 80H64M36 80H25Q20 80 20 75V64" stroke="white" stroke-width="8" fill="none" stroke-linecap="round"/>
+<rect x="33" y="33" width="14" height="34" rx="3" fill="#88ebc5"/><path d="M55 36H64V44H55ZM55 55H64V64H55Z" stroke="white" stroke-linejoin="round" stroke-width="6" fill="white"/></svg>

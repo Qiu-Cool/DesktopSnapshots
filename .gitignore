@@ -1,0 +1,22 @@
+# 构建、缓存、测试和私有工作区数据
+.vs/
+**/bin/
+**/obj/
+dist/
+.local/
+TestResults/
+*.user
+*.suo
+*.log
+*.bak
+__pycache__/
+*.pyc
+*.snapshot.json
+*.dmp
+
+Data/
+*.snap
+*.snap.tmp
+pair.js
+*.key
+*.zip
