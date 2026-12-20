@@ -18,7 +18,7 @@ $trees=[Microsoft.CodeAnalysis.SyntaxTree[]]@(
 $options=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::WindowsApplication).WithPlatform([Microsoft.CodeAnalysis.Platform]::X64)
 $compiler=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('DesktopSnapshots',$trees,$refs,$options)
 $buffer=[IO.MemoryStream]::new()
-$icon=[IO.File]::OpenRead((Join-Path $root 'assets/1-叠窗回转.ico'))
+$icon=[IO.File]::OpenRead((Join-Path $root 'assets/方案02/02C-叠存一帧.ico'))
 try {
  $resources=$compiler.CreateDefaultWin32Resources($true,$false,$null,$icon)
  $report=$compiler.Emit($buffer,$null,$null,$resources)

@@ -1,4 +1,4 @@
-<img src="assets/1-叠窗回转.svg" width="72" alt="叠窗回转">
+<img src="assets/方案02/02C-叠存一帧.svg" width="72" alt="桌面快照 · 叠存一帧">
 
 # 桌面快照 · DesktopSnapshots
 
