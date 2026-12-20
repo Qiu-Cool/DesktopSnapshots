@@ -12,6 +12,7 @@ sealed class Desktops
     static readonly Guid PinnedApp = new Guid("BB64D5B7-4DE3-4AB2-A87C-DB7601AEA7DC");
     static readonly Guid PinnedWindow = new Guid("C2DDEA68-66F2-4CF9-8264-1BFD00FBBBAC");
     internal static bool Ordinary(Guid id) => id != Guid.Empty && id != PinnedApp && id != PinnedWindow;
+    readonly Func<Guid> create;
     readonly Func<Guid> active;
     readonly Action<Guid> change;
     readonly Action<IntPtr, Guid> move;
@@ -20,7 +21,7 @@ sealed class Desktops
     public int LocalNumber { get; } = 1;
     public bool LocalOnly => move == null;
     public string Mode { get; }
-    internal enum Family { V10, V21, V22, V23, VModern }
+    internal enum Family { V10, V21, V22, V23, VModern, V24 }
 
     static int Build()
     {
@@ -37,6 +38,7 @@ sealed class Desktops
         22000 => new[] { Family.V21 },
         22621 => new[] { Family.VModern, Family.V23, Family.V22 },
         22631 => new[] { Family.VModern, Family.V23 },
+        26100 or 26200 => new[] { Family.V24 },
         >= 22000 => new[] { Family.VModern },
         _ => Array.Empty<Family>()
     };
@@ -48,13 +50,13 @@ sealed class Desktops
     sealed class Access
     {
         public Guid[] Ids;
-        public Func<Guid> Active;
+        public Func<Guid> Active, Create;
         public Action<Guid> Switch;
         public Action<IntPtr, Guid> Move;
     }
 
     static Access Bind<T>(IArray a, int count, Func<T, Guid> id, Func<Guid> current,
-        Func<IntPtr, bool> allowed, Action<IntPtr, T> place, Action<T> select)
+        Func<IntPtr, bool> allowed, Action<IntPtr, T> place, Action<T> select, Func<T> add)
     {
         a.Count(out var n);
         if (n < 1 || n != count) throw new InvalidOperationException("桌面数量已变化");
@@ -76,7 +78,7 @@ sealed class Desktops
         }
         return new Access
         {
-            Ids = ids, Active = current, Switch = target => select(Target(target)),
+            Ids = ids, Active = current, Create = () => id(add()), Switch = target => select(Target(target)),
             Move = (v, target) =>
             {
                 if (!allowed(v)) throw new Exception("窗口不允许跨桌面移动");
@@ -105,35 +107,42 @@ sealed class Desktops
                 var m = Get<IManager10>(service);
                 m.List(out var a);
                 return Bind<IDesktop10>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
-                    m.CanMove, m.Move, x => m.Switch(x));
+                    m.CanMove, m.Move, m.Switch, m.Create);
             }
             case Family.V21:
             {
                 var m = Get<IManager21>(service);
                 m.List(IntPtr.Zero, out var a);
                 return Bind<IDesktopEarly>(a, m.Count(IntPtr.Zero), x => x.Id(), () => m.Current(IntPtr.Zero).Id(),
-                    m.CanMove, m.Move, x => m.Switch(IntPtr.Zero, x));
+                    m.CanMove, m.Move, x => m.Switch(IntPtr.Zero, x), () => m.Create(IntPtr.Zero));
             }
             case Family.V22:
             {
                 var m = Get<IManager22>(service);
                 m.List(IntPtr.Zero, out var a);
                 return Bind<IDesktopEarly>(a, m.Count(IntPtr.Zero), x => x.Id(), () => m.Current(IntPtr.Zero).Id(),
-                    m.CanMove, m.Move, x => m.Switch(IntPtr.Zero, x));
+                    m.CanMove, m.Move, x => m.Switch(IntPtr.Zero, x), () => m.Create(IntPtr.Zero));
             }
             case Family.V23:
             {
                 var m = Get<IManager23>(service);
                 m.List(out var a);
                 return Bind<IDesktopModern>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
-                    m.CanMove, m.Move, x => m.Switch(x));
+                    m.CanMove, m.Move, m.Switch, m.Create);
             }
             case Family.VModern:
             {
                 var m = Get<IManagerModern>(service);
                 m.List(out var a);
                 return Bind<IDesktopModern>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
-                    m.CanMove, m.Move, x => m.Switch(x));
+                    m.CanMove, m.Move, m.Switch, m.Create);
+            }
+            case Family.V24:
+            {
+                var m = Get<IManager24>(service);
+                m.List(out var a);
+                return Bind<IDesktopModern>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
+                    m.CanMove, m.Move, m.Switch, m.Create);
             }
             default: throw new NotSupportedException();
         }
@@ -157,6 +166,9 @@ sealed class Desktops
                     catch (Exception ex) when (ex.HResult == unchecked((int)0x80004002)) { continue; }
                     Ids = access.Ids;
                     active = access.Active;
+                    // 未确认方法表的构建只使用通用前缀，禁止猜测 Create 的位置。
+                    if (family != Family.VModern || build == 22621 || build == 22631)
+                        create = access.Create;
                     change = access.Switch;
                     move = access.Move;
                     Mode = "多桌面 " + family;
@@ -221,6 +233,43 @@ sealed class Desktops
     {
         if (!LocalOnly) return;
         CheckLocal(Active, targets.Concat(Ids));
+    }
+
+    internal static Guid[] Complete(Guid[] ids, int count, Func<Guid> createOne, Func<Guid[]> refresh,
+        System.Threading.CancellationToken stop)
+    {
+        if (count > ids.Length && (count > 64 || createOne == null))
+            throw new InvalidOperationException("无法自动补建桌面，请先手动准备 " + count + " 个虚拟桌面。");
+        while (ids.Length < count)
+        {
+            stop.ThrowIfCancellationRequested();
+            var added = createOne();
+            var next = refresh();
+            if (!Ordinary(added) || ids.Contains(added) || next.Length != ids.Length + 1 ||
+                next.Last() != added || !ids.SequenceEqual(next.Take(ids.Length)))
+                throw new InvalidOperationException("桌面列表已变化，已停止恢复，请核对后重试。");
+            ids = next;
+        }
+        return ids;
+    }
+
+    public Desktops EnsureCount(int count, System.Threading.CancellationToken stop)
+    {
+        if (Ids.Length >= count) return this;
+        var current = this;
+        Guid origin = Active;
+        Guid Add()
+        {
+            if (current.create == null || current.Active != origin) throw new Exception("当前桌面已变化或系统不支持补建。");
+            return current.create();
+        }
+        Complete(Ids, count, Add, () =>
+        {
+            current = new Desktops();
+            if (current.LocalOnly || current.Active != origin) throw new Exception("补建后桌面状态发生变化，已停止恢复。");
+            return current.Ids;
+        }, stop);
+        return current;
     }
 
     public void SwitchTo(Guid target)

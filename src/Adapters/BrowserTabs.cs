@@ -19,11 +19,13 @@ static class BrowserTabs
         [DataMember] public string title;
         [DataMember] public string[] urls;
         [DataMember] public int total;
+        [DataMember] public int left, top, width, height;
+        [DataMember] public string state;
         public string Browser;
     }
 
     // 仅在新建、保存及恢复浏览器窗口时短暂接收。只绑定回环地址，不依赖管理员的 HTTP 地址预留。
-    internal static Group[] Receive(CancellationToken stop = default, IEnumerable<string> requested = null)
+    internal static Group[] Receive(CancellationToken stop = default, IEnumerable<string> requested = null, HashSet<string> heard = null)
     {
         var file = Path.Combine(Browsers.Folder, "pair.js");
         var key = Convert.FromBase64String(File.ReadAllText(file).Split('\'')[1]);
@@ -37,7 +39,7 @@ static class BrowserTabs
         try
         {
             server.Start(4);
-            while (!stop.IsCancellationRequested && clock.ElapsedMilliseconds < 3500)
+            while (!stop.IsCancellationRequested && clock.ElapsedMilliseconds < 4500)
             {
                 if (!server.Pending())
                 {
@@ -54,7 +56,12 @@ static class BrowserTabs
                         !source.StartsWith("chrome-extension://", StringComparison.Ordinal))
                         continue;
                     var browser = Browsers.Sender((IPEndPoint)client.Client.RemoteEndPoint, 48736);
-                    if (browser == null || (waiting.Count > 0 && !waiting.Contains(browser))) continue;
+                    if (browser == null) continue;
+                    if (waiting.Count > 0 && !waiting.Contains(browser))
+                    {
+                        if (headers.ContainsKey("X-Nonce")) heard?.Add(browser);
+                        continue;
+                    }
                     void Reply(string data)
                     {
                         var bytes = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: " +
@@ -65,6 +72,7 @@ static class BrowserTabs
                     if (headers.TryGetValue("X-Nonce", out var challenge) && challenge.Length == 32)
                     {
                         if (pending.Count >= 128) continue;
+                        heard?.Add(browser);
                         pending[challenge] = (browser, source);
                         Reply(Sign("read:" + challenge));
                         continue;
@@ -83,7 +91,7 @@ static class BrowserTabs
                         continue;
                     var body = new byte[length];
                     int pos = 0;
-                    while (pos < length && clock.ElapsedMilliseconds < 3500)
+                    while (pos < length && clock.ElapsedMilliseconds < 4500)
                     {
                         int n = stream.Read(body, pos, length - pos);
                         if (n == 0)
@@ -143,26 +151,73 @@ static class BrowserTabs
         return null;
     }
 
-    internal static void Assign(Item[] windows, Group[] groups, Func<IntPtr, string> title)
+    // 活动页标题可能带浏览器后缀、方向符或通知数。不靠窗口枚举顺序分配网址。
+    static string Title(string value) => (value ?? "").Trim().Trim('\u200e', '\u200f', '\u202a', '\u202c').Trim();
+
+    static bool MatchTitle(string name, Group g)
     {
-        var names = windows.ToDictionary(i => i, i => title(i.H));
-        foreach (var i in windows)
+        var page = Title(g.title);
+        if (page.Length == 0) return false;
+        return name == page || (name.StartsWith(page, StringComparison.Ordinal) && name.Length > page.Length &&
+            (char.IsWhiteSpace(name[page.Length]) || "-–—|".Contains(name[page.Length])));
+    }
+
+    static bool SameBounds(Item item, Group group)
+    {
+        if (group.state == "minimized") return item.Mode == "最小化";
+        if (item.Mode == "最小化" || group.width <= 0 || group.height <= 0 || item.Rect.Width < 1) return false;
+        double scale = Native.Scale(item.H);
+        var r = item.Rect;
+        bool Near(int px, int dip) => Math.Abs(px - dip * scale) <= 10;
+        return Near(r.Left, group.left) && Near(r.Top, group.top) &&
+            Near(r.Width, group.width) && Near(r.Height, group.height);
+    }
+
+    internal static void Assign(Item[] windows, Group[] groups, Func<IntPtr, string> title, HashSet<string> heard = null)
+    {
+        var names = windows.ToDictionary(i => i, i => Title(title(i.H)));
+        foreach (var byBrowser in windows.GroupBy(i => i.Path, StringComparer.OrdinalIgnoreCase))
         {
-            i.Urls = null;
-            i.WebNotice = "未连接，仅保存窗口";
-            var own = groups?.Where(g => string.Equals(g.Browser, i.Path, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (own == null || own.Length == 0) continue;
-            i.WebNotice = "无法区分标签页，仅保存窗口";
-            bool Matches(string name, Group g) => !string.IsNullOrEmpty(g.title) &&
-                (name == g.title || name.StartsWith(g.title + " ", StringComparison.Ordinal));
-            var found = own.Where(g => Matches(names[i], g)).ToArray();
-            if (found.Length != 1 || names.Count(n => i.Same(n.Key) && Matches(n.Value, found[0])) != 1)
-                continue;
-            var group = found[0];
-            i.Urls = group.urls.Where(Plan.SafeUrl).ToArray();
-            int skipped = group.total - i.Urls.Length;
-            i.WebNotice = (i.HasUrls ? i.Urls.Length + " 个网址" : "无可保存网址，仅窗口") +
-                (skipped > 0 ? "，跳过 " + skipped + " 个标签" : "");
+            var own = (groups ?? Array.Empty<Group>()).Where(g =>
+                string.Equals(g.Browser, byBrowser.Key, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var matches = new Dictionary<Item, Group>();
+            foreach (var i in byBrowser)
+            {
+                i.Urls = null;
+                i.WebNotice = heard?.Contains(i.Path) == true ? "未连接，请重新加载本目录的扩展" : "未连接，请在此浏览器安装或启用扩展";
+                if (own.Length == 0)
+                {
+                    var other = heard?.FirstOrDefault(id => Browsers.Supports(id) && !id.Equals(i.Path, StringComparison.OrdinalIgnoreCase));
+                    if (other != null && !heard.Contains(i.Path))
+                        i.WebNotice = "未连接，检测到 " + Browsers.Name(other) + " 的扩展。请在 " + i.Label + " 单独安装";
+                    continue;
+                }
+                i.WebNotice = "无法区分窗口，请切换到不同标题的标签页后重新检测";
+                var found = own.Where(g => MatchTitle(names[i], g)).ToArray();
+                if (found.Length > 1)
+                {
+                    var longest = found.Max(g => Title(g.title).Length);
+                    found = found.Where(g => Title(g.title).Length == longest).ToArray();
+                }
+                if (found.Length != 1 || byBrowser.Count(x => MatchTitle(names[x], found[0])) != 1)
+                {
+                    // 同名页只接受双向唯一的窗口位置，重叠、隐私窗口及信息不足时不猜测。
+                    var candidates = found.Length == 0 ? own.Where(g => string.IsNullOrWhiteSpace(g.title)) : found.AsEnumerable();
+                    found = candidates.Where(g => SameBounds(i, g)).ToArray();
+                    if (found.Length != 1 || byBrowser.Count(x => SameBounds(x, found[0])) != 1) continue;
+                }
+                matches.Add(i, found[0]);
+            }
+            foreach (var match in matches)
+            {
+                var i = match.Key;
+                var group = match.Value;
+                if (matches.Values.Count(g => g == group) != 1) continue;
+                i.Urls = group.urls.Where(Plan.SafeUrl).ToArray();
+                int skipped = group.total - i.Urls.Length;
+                i.WebNotice = (i.HasUrls ? i.Urls.Length + " 个网址" : "没有可保存的 HTTP(S) 网页") +
+                    (skipped > 0 ? "，跳过 " + skipped + " 个标签" : "");
+            }
         }
     }
 
@@ -174,16 +229,17 @@ static class BrowserTabs
         Group[] groups = null;
         try
         {
-            groups = Receive(stop, windows.Select(i => i.Path));
-            Assign(windows, groups, Native.Title);
+            var heard = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            groups = Receive(stop, windows.Select(i => i.Path), heard);
+            Assign(windows, groups, Native.Title, heard);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             // 端口占用、扩展未配对或数据损坏时仍可保存布局。
             foreach (var i in windows)
             {
                 i.Urls = null;
-                i.WebNotice = "未连接，仅保存窗口";
+                i.WebNotice = ex is SocketException ? "连接端口被占用，请稍后重新检测" : "未连接，请检查扩展文件后重新检测";
             }
         }
     }

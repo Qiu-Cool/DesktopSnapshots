@@ -31,6 +31,7 @@ async function collect() {
         if (!reply.ok || await reply.text() !== await sign("read:" + nonce)) return;
         const all = await chrome.windows.getAll({populate: true, windowTypes: ["normal"]});
         const body = JSON.stringify(all.filter(w => !w.incognito).map(w => ({
+            left: w.left, top: w.top, width: w.width, height: w.height, state: w.state,
             title: w.tabs.find(t => t.active)?.title || "",
             urls: w.tabs.map(address).filter(Boolean),
             total: w.tabs.length
@@ -46,7 +47,10 @@ async function collect() {
 }
 chrome.runtime.onStartup.addListener(collect);
 chrome.alarms.onAlarm.addListener(collect);
+// 扩展休眠后，浏览器失去焦点或切换标签时立即恢复检测。
+chrome.windows.onFocusChanged.addListener(collect);
+chrome.tabs.onActivated.addListener(collect);
 chrome.alarms.create("检查连接", {periodInMinutes: 1});
-setInterval(collect, 1500);
+setInterval(collect, 1000);
 setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
 collect();

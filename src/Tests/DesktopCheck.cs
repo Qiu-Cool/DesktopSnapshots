@@ -15,8 +15,8 @@ static class DesktopCheck
         Route(22000, F.V21);
         Route(22621, F.VModern, F.V23, F.V22);
         Route(22631, F.VModern, F.V23);
-        Route(26100, F.VModern);
-        Route(26200, F.VModern);
+        Route(26100, F.V24);
+        Route(26200, F.V24);
         Route(30000, F.VModern);
         assert(!Desktops.Ordinary(new Guid("BB64D5B7-4DE3-4AB2-A87C-DB7601AEA7DC")) &&
                !Desktops.Ordinary(new Guid("C2DDEA68-66F2-4CF9-8264-1BFD00FBBBAC")), "排除固定在所有桌面的窗口");
@@ -28,6 +28,32 @@ static class DesktopCheck
                !Desktops.Valid(new[] { a }, 1, b) &&
                !Desktops.Valid(new[] { a }, 2, a) &&
                !Desktops.Valid(Array.Empty<Guid>(), 0, a), "拒绝错误桌面清单");
+        var c = Guid.NewGuid();
+        int calls = 0;
+        Guid Create() { calls++; return c; }
+        var complete = Desktops.Complete(new[] { a, b }, 3, Create, () => new[] { a, b, c }, default);
+        var saved = new Snapshot { Items = new() {
+            new Item { Desktop = Guid.NewGuid(), Number = 1 },
+            new Item { Desktop = Guid.NewGuid(), Number = 3 }
+        }};
+        Restore.Remap(saved, complete);
+        assert(saved.Items[0].Desktop == a && saved.Items[1].Desktop == c &&
+            Desktops.Complete(complete, 3, Create, null, default) == complete && calls == 1, "补建一个、老快照按编号归位和重复恢复");
+        saved.DesktopCount = 4;
+        assert(Restore.Required(saved) == 4, "保留空桌面");
+        void Reject(Func<Guid> createOne, Func<Guid[]> refresh, int count, bool cancel = false)
+        {
+            try { Desktops.Complete(new[] { a, b }, count, createOne, refresh, new System.Threading.CancellationToken(cancel)); }
+            catch (InvalidOperationException) { return; }
+            catch (OperationCanceledException) when (cancel) { return; }
+            throw new Exception("异常补建未停止");
+        }
+        Reject(null, null, 3);
+        Reject(Create, null, 10000);
+        Reject(Create, null, 3, true);
+        assert(calls == 1, "取消及异常不创建");
+        Reject(Create, () => new[] { b, a, c }, 3);
+        Reject(Create, () => new[] { a, b }, 3);
         Desktops.CheckLocal(a, new[] { a, a });
         foreach (var ids in new[] { new[] { a, b }, new[] { b } })
         {

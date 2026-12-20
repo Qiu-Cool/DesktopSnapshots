@@ -198,12 +198,12 @@ static class Adapters
         return args;
     }
 
-    public static string StartArguments(Item i)
+    public static string StartArguments(Item i, string extensionFolder = null)
     {
         var args = Arguments(i);
         if (!i.IsBrowser)
             return args;
-        string folder = Browsers.Folder;
+        string folder = extensionFolder ?? Browsers.Folder;
         if (folder.Contains(",") || !File.Exists(Path.Combine(folder, "manifest.json")) || !File.Exists(Path.Combine(folder, "pair.js")))
             return args;
         // 仅随本次浏览器进程加载，不更改扩展设置和用户的启动入口。

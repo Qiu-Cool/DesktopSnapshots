@@ -5,7 +5,7 @@ using System.Windows;
 using System.Threading;
 using System.Runtime.InteropServices;
 
-[assembly: System.Reflection.AssemblyVersion("0.10.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.11.0.0")]
 [assembly: System.Reflection.AssemblyProduct("桌面快照")]
 [assembly: System.Reflection.AssemblyTitle("桌面快照")]
 
@@ -111,11 +111,10 @@ static class Program
 
             var app = new Application();
             var home = AppDomain.CurrentDomain.BaseDirectory;
-            var pair = Path.Combine(Browsers.Folder, "pair.js");
-            if (Directory.Exists(Browsers.Folder) && !File.Exists(pair))
-                Portable.Write(pair, System.Text.Encoding.UTF8.GetBytes("const pairKey = '" +
-                    Convert.ToBase64String(Portable.Random(32)) + "';"));
             var store = Store.OpenFolder(home, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopSnapshots"));
+            try { store.PairBrowser(home); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            { store.PairingFailed(); }
             var view = new MainView(store);
             view.PrepareStartup(updating);
             if (updating)

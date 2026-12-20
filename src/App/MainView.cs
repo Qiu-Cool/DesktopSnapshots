@@ -98,7 +98,7 @@ sealed partial class MainView : Window
     public MainView(Store data)
     {
         store = data;
-        Title = "桌面快照 v0.10";
+        Title = "桌面快照 v0.11";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Width = Math.Min(1100, SystemParameters.WorkArea.Width);
         Height = Math.Min(770, SystemParameters.WorkArea.Height);
@@ -197,18 +197,16 @@ sealed partial class MainView : Window
 
     static void SetupBrowser(Window owner, Item item, Func<Task> recheck)
     {
-        string url = item.Path.Equals("msedge", StringComparison.OrdinalIgnoreCase) ? "edge://extensions/" : "chrome://extensions/";
-        string text = "是否复制 " + url + " 并定位本地扩展？这会替换剪贴板内容。\n\n" +
-            "1. 在 " + item.Label + " 地址栏粘贴并回车。\n" +
-            "2. 开启「开发者模式」，将选中的「360网址采集」文件夹拖入页面，或点「加载已解压的扩展程序」选择它。\n" +
-            "3. 关闭管理页，回到快照会自动检测。每个浏览器配置只需设置一次。";
+        string text = "1. 打开 " + item.Label + " 的扩展管理页面。\n" +
+            "2. 开启「开发者模式」。\n" +
+            "3. 将「" + Browsers.Extension + "」文件夹拖入页面。\n\n" +
+            "点「确定」定位文件夹。装好后回到桌面快照，程序会自动检测。";
         if (MessageBox.Show(owner, text, "连接 " + item.Label, MessageBoxButton.OKCancel,
             MessageBoxImage.Information) != MessageBoxResult.OK) return;
         try
         {
             if (!new[] { "manifest.json", "tabs.js", "pair.js" }.All(file => File.Exists(Path.Combine(Browsers.Folder, file))))
-                throw new Exception("找不到配对组件，请检查程序旁的「360网址采集」目录。");
-            Clipboard.SetText(url);
+                throw new Exception("找不到配对组件，请检查程序旁的「浏览器网址采集拓展程序」目录。");
             Process.Start("explorer.exe", "/select,\"" + Browsers.Folder + "\"");
             // 确认框关闭后才订阅，避免把确认框归还焦点当成设置完成。
             async void Returned(object sender, EventArgs args)
@@ -280,7 +278,7 @@ sealed partial class MainView : Window
         icon.Margin = new Thickness(0, 0, 10, 0);
         Dock(line, icon, System.Windows.Controls.Dock.Left);
         string label = editing ? (i.IsBrowser || i.IsWeChat ? i.Caption : i.Path + (i.CanOpen || i.Type == "未识别" ? "" : "   · 仅复用"))
-                               : (i.IsBrowser && !i.HasUrls ? i.Label + "  ·  仅窗口" : i.Label);
+                               : (i.IsBrowser ? i.Label + (i.HasUrls ? "  ·  " + i.Urls.Length + " 个网址" : "  ·  仅窗口") : i.Label);
         if (!string.IsNullOrEmpty(i.Position))
         {
             var pos = Text(i.Type == "Excel" ? "工作表 · " + i.Position : i.Position, 12, "#096B61");
@@ -522,14 +520,14 @@ sealed partial class MainView : Window
         Lock(true, "正在读取各桌面的窗口…");
         try
         {
-            var (choices, localOnly) = await Worker.Run(() =>
+            var (choices, localOnly, desktopCount) = await Worker.Run(() =>
             {
                 var d = new Desktops();
                 if (original != null) d.Guard(original.Items.Select(i => i.Desktop));
                 var items = Native.Scan(d);
                 foreach (var i in items)
                     i.Icon = AppIcons.Read(i);
-                return (items, d.LocalOnly);
+                return (items, d.LocalOnly, d.LocalOnly ? 0 : d.Ids.Length);
             });
             var browsers = choices.Where(i => i.IsBrowser).ToArray();
             foreach (var i in browsers)
@@ -617,7 +615,7 @@ sealed partial class MainView : Window
                     save.IsEnabled = false;
                     notice.Text = "正在核对浏览器标签页…";
                     // 先让名称框获得焦点。异步完成后保留用户已经调整的勾选。
-                    var probe = browsers.Select(i => new Item { Type = i.Type, Path = i.Path, H = i.H }).ToArray();
+                    var probe = browsers.Select(i => new Item { Type = i.Type, Path = i.Path, H = i.H, Rect = i.Rect, Mode = i.Mode }).ToArray();
                     await Worker.Run(() => { BrowserTabs.Read(probe, reading.Token); return true; });
                     if (!dialog.IsVisible)
                         return;
@@ -651,6 +649,7 @@ sealed partial class MainView : Window
             var snap = new Snapshot
             {
                 Id = original?.Id ?? Guid.NewGuid(),
+                DesktopCount = desktopCount,
                 Revision = original?.Revision ?? 0
             };
             save.Click += (a, b) =>
@@ -669,9 +668,9 @@ sealed partial class MainView : Window
                     return;
                 }
 
-                var missing = snap.Items.Where(i => i.IsBrowser && !i.HasUrls).Select(i => i.Label).Distinct().ToArray();
-                if (missing.Length > 0 && MessageBox.Show(dialog, string.Join("、", missing) +
-                    " 有窗口未读取到网址，只能保存布局。继续保存吗？", "仅保存窗口布局", MessageBoxButton.OKCancel,
+                var missing = snap.Items.Where(i => i.IsBrowser && !i.HasUrls).Select(i => $"桌面 {i.Number} · {i.Label}　{i.WebNotice}").ToArray();
+                if (missing.Length > 0 && MessageBox.Show(dialog, string.Join("\n", missing) +
+                    "\n\n这些窗口只保存布局。继续保存吗？", "部分窗口没有网址", MessageBoxButton.OKCancel,
                     MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
                     return;
                 if (original != null && MessageBox.Show(dialog, Plan.Diff(original, snap.Items) + "\n\n移出仅影响记录。上一版连同原有截图仍会保留。", "确认覆盖「" + original.Name + "」", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK)
@@ -773,16 +772,10 @@ sealed partial class MainView : Window
                 retry.HorizontalAlignment = HorizontalAlignment.Left;
                 retry.Click += async (a, b) => await Execute(result);
                 detail.Children.Add(Space(retry, 10));
-                if (result.Failed.Values.Any(x => x.Contains("原虚拟桌面已不存在")))
-                {
-                    var rebind = Btn("按编号重新关联桌面");
-                    rebind.HorizontalAlignment = HorizontalAlignment.Left;
-                    rebind.Click += async (_, _) => await Rebind();
-                    detail.Children.Add(Space(rebind, 8));
-                }
                 body.Children.Insert(1, Space(Box(detail, "#FFF5E4"), 0, 12));
             }
         }
+        catch (OperationCanceledException) { status.Text = "已停止恢复。"; }
         catch (Exception e)
         {
             status.Text = "恢复中断　" + e.Message;

@@ -9,21 +9,22 @@ $tag = "v$($version.FileMajorPart).$($version.FileMinorPart)"
 $package = Join-Path $dist "DesktopSnapshots-$tag-win-x64.zip"
 $files = [ordered]@{
     '桌面快照.exe' = $entry
-    '360网址采集/manifest.json' = Join-Path $dist '360网址采集/manifest.json'
-    '360网址采集/tabs.js' = Join-Path $dist '360网址采集/tabs.js'
+    '浏览器网址采集拓展程序/manifest.json' = Join-Path $dist '浏览器网址采集拓展程序/manifest.json'
+    '浏览器网址采集拓展程序/tabs.js' = Join-Path $dist '浏览器网址采集拓展程序/tabs.js'
     'VirtualDesktop-1.13.txt' = Join-Path $dist 'VirtualDesktop-1.13.txt'
     '使用说明.txt' = Join-Path $root 'docs/使用说明.txt'
 }
 $tmp = $package + '.tmp'
 $archive = [IO.Compression.ZipFile]::Open($tmp,[IO.Compression.ZipArchiveMode]::Create)
 try {
+    [void]$archive.CreateEntry('DesktopSnapshots/快照存放处/')
     foreach ($name in $files.Keys) {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$files[$name],"DesktopSnapshots/$name")
     }
 } finally { $archive.Dispose() }
 $check = [IO.Compression.ZipFile]::OpenRead($tmp)
 try {
-    if ($check.Entries.Count -ne $files.Count) { throw '包内文件数量不符' }
+    if ($check.Entries.Count -ne ($files.Count + 1) -or !$check.GetEntry('DesktopSnapshots/快照存放处/')) { throw '包内文件数量不符' }
     foreach ($name in $files.Keys) {
         $stream = $check.GetEntry("DesktopSnapshots/$name").Open()
         try {

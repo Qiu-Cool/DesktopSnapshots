@@ -35,11 +35,11 @@ sealed class Portable
         if (!File.Exists(path))
         {
             if (Directory.EnumerateFiles(root, "*.snap*").Any() || File.Exists(Path.Combine(root, "settings.json")))
-                throw new IOException("Data 缺少 portable.key，请从同一份备份还原密钥。");
+                throw new IOException("快照存放处缺少 portable.key，请从同一份备份还原密钥。");
             Write(path, Random(64));
         }
         key = File.ReadAllBytes(path);
-        if (key.Length != 64) throw new IOException("Data 内的便携密钥损坏。");
+        if (key.Length != 64) throw new IOException("快照存放处内的便携密钥损坏。");
     }
 
     // .NET Framework 4.8，独立的加密和认证密钥。先校验整个封包，再解密。
@@ -131,9 +131,68 @@ sealed partial class Store
         Settings = p;
     }
 
+    public void PairingFailed() => Notice = (Notice + " 浏览器扩展配对失败，请检查目录写入权限。").Trim();
+    public const string Folder = "快照存放处";
+
+    // 只迁移随机配对值，不从快照目录加载可执行脚本。
+    public void PairBrowser(string home)
+    {
+        var folder = Path.Combine(home, Browsers.Extension);
+        if (!Directory.Exists(folder)) return;
+        string pair = Path.Combine(folder, "pair.js");
+        string saved = Path.Combine(root, "浏览器配对.dat");
+        string legacy = Path.Combine(home, "360网址采集", "pair.js");
+        byte[] ReadPair(string path)
+        {
+            if (!File.Exists(path)) return null;
+            var parts = File.ReadAllText(path).Split('\'');
+            if (parts.Length != 3) return null;
+            try { var value = Convert.FromBase64String(parts[1]); return value.Length == 32 ? value : null; }
+            catch (FormatException) { return null; }
+        }
+        byte[] key = null;
+        if (File.Exists(saved))
+            try { key = portable.Open(File.ReadAllBytes(saved)); }
+            catch (InvalidDataException) { /* 配对损坏不阻断快照读取。 */ }
+        if (key?.Length != 32)
+        {
+            key = ReadPair(legacy) ?? ReadPair(pair) ?? Portable.Random(32);
+            Portable.Write(saved, portable.Seal(key));
+        }
+        string script = "const pairKey = '" + Convert.ToBase64String(key) + "';";
+        if (!File.Exists(pair) || File.ReadAllText(pair) != script)
+            Portable.Write(pair, System.Text.Encoding.UTF8.GetBytes(script));
+    }
+
     public static Store OpenFolder(string home, string legacy)
     {
-        string root = Path.Combine(home, "Data");
+        string root = Path.Combine(home, Folder);
+        string old = Path.Combine(home, "Data");
+        if (Directory.Exists(old) && Directory.EnumerateFileSystemEntries(old).Any() &&
+            (!Directory.Exists(root) || !Directory.EnumerateFileSystemEntries(root).Any()))
+        {
+            // 在同一卷的临时目录核对副本。导入中断时不把半份数据当成已完成的升级。
+            var stage = Directory.CreateDirectory(Path.Combine(home, ".迁移-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(old))
+                {
+                    var name = Path.GetFileName(file);
+                    if (name != "portable.key" && name != "settings.json" && name != "浏览器配对.dat" &&
+                        !name.EndsWith(".snap", StringComparison.OrdinalIgnoreCase) &&
+                        !name.EndsWith(".snap.bak", StringComparison.OrdinalIgnoreCase)) continue;
+                    File.Copy(file, Path.Combine(stage, name));
+                }
+                if (Directory.EnumerateFiles(stage).Any())
+                {
+                    _ = new Portable(stage);
+                    if (Directory.Exists(root)) Directory.Delete(root, false);
+                    Directory.Move(stage, root);
+                    return new Store(root);
+                }
+            }
+            finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
+        }
         bool fresh = !Directory.Exists(root) || !Directory.EnumerateFileSystemEntries(root).Any();
         var store = new Store(root);
         if (!fresh || !Directory.Exists(legacy)) return store;

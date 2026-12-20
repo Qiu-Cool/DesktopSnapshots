@@ -74,6 +74,15 @@ static class Native
             RedrawWindow(i.H, IntPtr.Zero, IntPtr.Zero, 0x81); // 异步重绘主窗和子控件。
     }
 
+    [DllImport("user32.dll")]
+    static extern uint GetDpiForWindow(IntPtr h);
+
+    public static double Scale(IntPtr h)
+    {
+        try { uint dpi = GetDpiForWindow(h); return dpi == 0 ? 1 : dpi / 96.0; }
+        catch (EntryPointNotFoundException) { return 1; }
+    }
+
     public static Rectangle Bounds(IntPtr h) => GetWindowRect(h, out var box) ? box.Rect : Rectangle.Empty;
     [DllImport("user32")]
     static extern int GetWindowThreadProcessId(IntPtr h, out int pid);

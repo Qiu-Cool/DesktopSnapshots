@@ -60,6 +60,7 @@ interface IManager10
     [PreserveSig]
     int Adjacent(IDesktop10 source, int direction, out IDesktop10 next);
     void Switch(IDesktop10 target);
+    IDesktop10 Create();
 }
 
 [ComImport, Guid("536D3495-B208-4CC9-AE26-DE8111275BF8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -80,6 +81,7 @@ interface IManager21
     [PreserveSig]
     int Adjacent(IDesktopEarly source, int direction, out IDesktopEarly next);
     void Switch(IntPtr mon, IDesktopEarly target);
+    IDesktopEarly Create(IntPtr mon);
 }
 
 [ComImport, Guid("B2F925B9-5A0F-4D2E-9F4D-2B1507593C10"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -94,6 +96,7 @@ interface IManager22
     [PreserveSig]
     int Adjacent(IDesktopEarly source, int direction, out IDesktopEarly next);
     void Switch(IntPtr mon, IDesktopEarly target);
+    IDesktopEarly Create(IntPtr mon);
 }
 
 [ComImport, Guid("3F07F4BE-B107-441A-AF0F-39D82529072C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -114,6 +117,7 @@ interface IManager23
     [PreserveSig]
     int Adjacent(IDesktopModern source, int direction, out IDesktopModern next);
     void Switch(IDesktopModern target);
+    IDesktopModern Create();
 }
 
 [ComImport, Guid("53F5CA0B-158F-4124-900C-057158060B27"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -127,4 +131,21 @@ interface IManagerModern
     [PreserveSig]
     int Adjacent(IDesktopModern source, int direction, out IDesktopModern next);
     void Switch(IDesktopModern target);
+    IDesktopModern Create();
+}
+
+// 24H2 起共用标识的管理器在创建前多了一个方法。
+[ComImport, Guid("53F5CA0B-158F-4124-900C-057158060B27"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IManager24
+{
+    int Count();
+    void Move(IntPtr view, IDesktopModern d);
+    bool CanMove(IntPtr view);
+    IDesktopModern Current();
+    void List(out IArray array);
+    [PreserveSig]
+    int Adjacent(IDesktopModern source, int direction, out IDesktopModern next);
+    void Switch(IDesktopModern target);
+    void SwitchAndMoveForeground(IDesktopModern target);
+    IDesktopModern Create();
 }

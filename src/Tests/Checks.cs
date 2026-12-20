@@ -25,7 +25,8 @@ static class Checks
             string prefix = Environment.GetEnvironmentVariable("SNAP_TEST_PREFIX");
             var handles = Environment.GetEnvironmentVariable("SNAP_TEST_WINDOWS")?.Split(',');
             Assert(handles?.Length == 2 || handles?.Length == 3, "请用隔离浏览器脚本运行");
-            if (handles.Length == 3) expected.Add("chrome", "/chrome?x=1&y=2");
+            bool two = handles.Length == 3 && handles.Any(value => Native.Title(new IntPtr(long.Parse(value))).StartsWith("快照示例二"));
+            if (handles.Length == 3 && !two) expected.Add("chrome", "/chrome?x=1&y=2");
             var desktop = Guid.NewGuid();
             var windows = handles.Select(value =>
             {
@@ -38,21 +39,28 @@ static class Checks
                 Native.Read(sample);
                 return sample;
             }).ToList();
-            Assert(expected.Keys.All(id => windows.Count(i => id.Equals(i.Path, StringComparison.OrdinalIgnoreCase)) == 1),
+            Assert(expected.Keys.All(id => windows.Count(i => id.Equals(i.Path, StringComparison.OrdinalIgnoreCase)) == (two && id == "360ChromeX" ? 2 : 1)),
                 "浏览器窗口身份重复");
             BrowserTabs.Read(windows);
             var limited = windows.SingleOrDefault(i => i.Path.Equals("chrome", StringComparison.OrdinalIgnoreCase) && !i.HasUrls);
             if (limited != null) Assert(limited.WebNotice.StartsWith("未连接"), "Chrome 未能区分页面");
             foreach (var sample in windows.Where(i => i != limited))
-                Assert(sample.Urls?.SequenceEqual(new[] { prefix + expected[sample.Path], prefix + "/b#part" }) == true,
+                Assert(sample.Urls?.SequenceEqual(Native.Title(sample.H).StartsWith("快照示例二")
+                    ? new[] { prefix + "/second/1", prefix + "/second/2#part" }
+                    : new[] { prefix + expected[sample.Path], prefix + "/b#part" }) == true,
                     sample.Label + " 未取得对应的两个网址");
+            // 保存前马上再查一次，覆盖短连接连续重开和扩展后台唤醒。
+            var firstRead = windows.Select(i => i.Urls).ToArray();
+            BrowserTabs.Read(windows);
+            Assert(windows.Select((i, n) => i == limited || (i.HasUrls && i.Urls.SequenceEqual(firstRead[n]))).All(ok => ok),
+                "再次核对网址不一致");
             var testStore = new Store(Path.Combine(root, Guid.NewGuid().ToString("N")));
             testStore.Save(new Snapshot { Name = "浏览器隔离验证", Items = windows });
             var copy = testStore.List().Single();
             Assert(copy.Items.Count == windows.Count && copy.Items.All(i => Plan.Match(i, windows)?.HasUrls == i.HasUrls),
                 "隔离浏览器快照回读不一致");
             return "通过　同轮采集 360、Edge 同标题窗口，各两个网址，参数与锚点正确" +
-                (windows.Count == 2 ? "" : limited != null ? "，Chrome 未自动连接，仅保留布局" : "，Chrome 双标签") +
+                (two ? "，360 双窗口连续两次核对" : windows.Count == 2 ? "" : limited != null ? "，Chrome 未自动连接，仅保留布局" : "，Chrome 双标签") +
                 "，默认勾选、加密回读与匹配通过";
         }
         if (mode == "--auto-check")
@@ -122,8 +130,12 @@ static class Checks
         var b2 = Browser();
         b2.H = new IntPtr(2);
         Assert(a.CanOpen && !a.HasUrls && Adapters.Arguments(a) == "--new-window", "旧浏览器记录");
-        Assert(Adapters.StartArguments(a).StartsWith("--load-extension=\"") &&
-            Adapters.StartArguments(a).EndsWith("360网址采集\" --new-window") &&
+        var extension = Directory.CreateDirectory(Path.Combine(dir, Browsers.Extension)).FullName;
+        File.WriteAllText(Path.Combine(extension, "manifest.json"), "{}");
+        Assert(Adapters.StartArguments(a, extension) == "--new-window", "未配对不加载扩展");
+        File.WriteAllText(Path.Combine(extension, "pair.js"), "");
+        Assert(Adapters.StartArguments(a, extension).StartsWith("--load-extension=\"") &&
+            Adapters.StartArguments(a, extension).EndsWith("浏览器网址采集拓展程序\" --new-window") &&
             Adapters.StartArguments(wx) == "", "360 自动加载与微信唤起参数");
         using (var gray = new Bitmap(480, 640))
         using (var painter = Graphics.FromImage(gray))
@@ -226,6 +238,21 @@ static class Checks
         Assert(webStore.List().Single().Items[0].Urls.SequenceEqual(a.Urls), "网址加密往返");
         BrowserTabs.Assign(new[] { a, b2 }, groupsForTest, h => "甲 - 360");
         Assert(!a.HasUrls && !b2.HasUrls, "同标题不猜测");
+        a.Rect = new Rectangle(0, 0, 800, 600);
+        b2.Rect = new Rectangle(820, 0, 800, 600);
+        var sameTitle = new[] {
+            new BrowserTabs.Group { Browser = a.Path, title = "甲", urls = new[] { "https://example.org/2" }, total = 1, left = 820, top = 0, state = "normal", width = 800, height = 600 },
+            new BrowserTabs.Group { Browser = a.Path, title = "甲", urls = new[] { "https://example.org/1" }, total = 1, width = 800, height = 600 }
+        };
+        BrowserTabs.Assign(new[] { a, b2 }, sameTitle, h => "甲 - 360");
+        Assert(a.Urls.Single().EndsWith("/1") && b2.Urls.Single().EndsWith("/2"), "同标题按唯一位置配对");
+        b2.Rect = a.Rect;
+        BrowserTabs.Assign(new[] { a, b2 }, sameTitle, h => "甲 - 360");
+        Assert(!a.HasUrls && !b2.HasUrls, "同标题重叠拒绝误配");
+        BrowserTabs.Assign(new[] { a }, null, h => "", new HashSet<string> { a.Path });
+        Assert(!a.HasUrls && a.Hint.Contains("重新加载"), "扩展配对失败提示");
+        BrowserTabs.Assign(new[] { a }, null, h => "", new HashSet<string> { "msedge" });
+        Assert(!a.HasUrls && a.Hint.Contains("Edge") && a.Hint.Contains("360"), "插件装在其他浏览器");
         var back = Add(1, 1, @"D:\乙\数据.xlsx", 0);
         Add(3, 2, "测试三", 12);
         Assert(snap.Groups.Select(g => g.First().Number).SequenceEqual(new[] { 1, 3 }), "桌面序号");
@@ -319,6 +346,6 @@ static class Checks
         PortableCheck.Run(dir, snap, Assert);
         RecoveryCheck.Run(dir, Assert);
         VisualCheck.Run(root);
-        return "通过　Win10/11 接口分支与兼容模式保护、便携迁移和设置、启动指定与取消、交接跳过、桌面重绑、标题栏图标、三路并行与资源互斥、取消与失败隔离、旧版页表兼容、隐藏表拒绝、同路径双文件夹分配与补开、重试保留成功窗、有道启动限制、微信隐藏主窗与唤起回退、绘制重试、单窗预览、微信进程分流、桌面往返与中断、PPT 调序和删页、双 Codex、全选控件、Office 路径、多浏览器同标题与断连隔离、顶栏与负坐标背景、图标、微信灰窗识别、360 自动加载参数、默认名称与重名、微信与浏览器旧记录、分窗口网址匹配、网址过滤与加密、启动参数、界面离屏渲染、副屏缩放、桌面 1/3、三桌面、四桌面、同名区分、歧义拒绝、遮挡像素、最小化、缺图、加密往返、覆盖、关闭截图、还原、过期写入和坏记录隔离";
+        return "通过　桌面按需补建与编号归位、Data 与配对迁移、同标题按位置核对、Win10/11 接口分支与兼容模式保护、便携迁移和设置、启动指定与取消、交接跳过、桌面重绑、标题栏图标、三路并行与资源互斥、取消与失败隔离、旧版页表兼容、隐藏表拒绝、同路径双文件夹分配与补开、重试保留成功窗、有道启动限制、微信隐藏主窗与唤起回退、绘制重试、单窗预览、微信进程分流、桌面往返与中断、PPT 调序和删页、双 Codex、全选控件、Office 路径、多浏览器同标题与断连隔离、顶栏与负坐标背景、图标、微信灰窗识别、360 自动加载参数、默认名称与重名、微信与浏览器旧记录、分窗口网址匹配、网址过滤与加密、启动参数、界面离屏渲染、副屏缩放、桌面 1/3、三桌面、四桌面、同名区分、歧义拒绝、遮挡像素、最小化、缺图、加密往返、覆盖、关闭截图、还原、过期写入和坏记录隔离";
     }
 }

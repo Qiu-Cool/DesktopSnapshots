@@ -24,7 +24,8 @@ static class Browsers
     public static IEnumerable<string> Ids => Known.Keys;
     public static bool Supports(string id) => id != null && Known.ContainsKey(id);
     public static string Name(string id) => Known[id].Label;
-    public static string Folder => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "360网址采集");
+    public const string Extension = "浏览器网址采集拓展程序";
+    public static string Folder => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, Extension);
 
     public static string Installed(string id)
     {

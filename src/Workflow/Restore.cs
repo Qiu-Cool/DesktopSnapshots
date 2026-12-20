@@ -78,11 +78,57 @@ static class Restore
         finally { foreach (var step in active.Values) step.Dispose(); }
     }
 
+    internal static int Required(Snapshot s)
+    {
+        var groups = s.Groups.ToArray();
+        if (groups.Any(g => g.Any(i => i.Number < 1 || i.Number != g.First().Number)) ||
+            groups.Select(g => g.First().Number).Distinct().Count() != groups.Length)
+            throw new Exception("快照桌面编号冲突，已停止恢复。");
+        return Math.Max(s.DesktopCount, s.Items.Max(i => i.Number));
+    }
+
+    internal static void Remap(Snapshot s, Guid[] ids)
+    {
+        if (Required(s) > ids.Length) throw new Exception("桌面数量不足。");
+        var map = s.Groups.ToDictionary(g => g.Key, g => ids[g.First().Number - 1]);
+        foreach (var image in s.Images)
+            if (map.TryGetValue(image.Desktop, out var target)) image.Desktop = target;
+        foreach (var item in s.Items) item.Desktop = map[item.Desktop];
+    }
+
     public static Outcome Run(Snapshot s, Outcome previous, CancellationToken stop, Action<string> progress, bool launchOnTarget = false)
     {
         s.Validate();
         var d = new Desktops();
         d.Guard(s.Items.Select(i => i.Desktop));
+        if (d.LocalOnly) return RunReady(s, previous, stop, progress, launchOnTarget, d);
+        int needed = Required(s);
+        if (needed > d.Ids.Length)
+        {
+            progress($"正在补建 {needed - d.Ids.Length} 个虚拟桌面…");
+            d = d.EnsureCount(needed, stop);
+        }
+        stop.ThrowIfCancellationRequested();
+        if (s.Items.All(i => d.Ids.Contains(i.Desktop)))
+            return RunReady(s, previous, stop, progress, launchOnTarget, d);
+
+        // 关联仅限本次恢复。保持条目对象不变，便于重试沿用已成功的窗口。
+        var originals = s.Items.Select(i => i.Desktop).ToArray();
+        var images = s.Images.Select(p => p.Desktop).ToArray();
+        try
+        {
+            Remap(s, d.Ids);
+            return RunReady(s, previous, stop, progress, launchOnTarget, d);
+        }
+        finally
+        {
+            for (int n = 0; n < s.Items.Count; n++) s.Items[n].Desktop = originals[n];
+            for (int n = 0; n < s.Images.Count; n++) s.Images[n].Desktop = images[n];
+        }
+    }
+
+    static Outcome RunReady(Snapshot s, Outcome previous, CancellationToken stop, Action<string> progress, bool launchOnTarget, Desktops d)
+    {
         var ids = d.Ids;
         var result = new Outcome();
         bool MixedLayout(Item i) => i.IsBrowser && !i.HasUrls && s.Items.Any(x => x.HasUrls && i.Same(x));

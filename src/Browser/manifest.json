@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "桌面快照 · 网页地址采集",
-  "version": "1.1.0",
+  "name": "桌面快照 · 浏览器网址采集拓展程序",
+  "version": "1.2.0",
   "description": "仅在本机桌面快照请求时，提供各普通窗口的网页地址。不读取网页正文。",
   "permissions": ["tabs", "alarms"],
   "host_permissions": ["http://127.0.0.1/*"],

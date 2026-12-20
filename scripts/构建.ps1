@@ -25,7 +25,7 @@ try {
 } finally { $icon.Dispose() }
 $report.Diagnostics | Where-Object {$_.Severity -in 'Error','Warning'} | ForEach-Object {$_.ToString()}
 if(!$report.Success){throw '编译失败'}
-$extension=Join-Path $target '360网址采集'
+$extension=Join-Path $target '浏览器网址采集拓展程序'
 [void][IO.Directory]::CreateDirectory($extension)
 foreach($name in 'manifest.json','tabs.js'){
  Copy-Item -LiteralPath (Join-Path $root "src\Browser\$name") -Destination $extension -Force

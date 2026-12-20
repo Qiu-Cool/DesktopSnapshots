@@ -14,7 +14,7 @@ static class PortableCheck
     {
         var legacy = Directory.CreateDirectory(Path.Combine(temp, "旧版本")).FullName;
         var home = Path.Combine(temp, "程序");
-        var dest = Path.Combine(temp, "新路径", "Data");
+        var dest = Path.Combine(temp, "新路径", Store.Folder);
         var filename = sample.Id.ToString("N") + ".snap";
         var path = Path.Combine(legacy, filename);
         using var m = new MemoryStream();
@@ -30,16 +30,33 @@ static class PortableCheck
         first.Save(other);
         first.Configure(other.Id, false);
         first.Configure(sample.Id, true);
+        var ext = Directory.CreateDirectory(Path.Combine(home, Browsers.Extension)).FullName;
+        var oldExt = Directory.CreateDirectory(Path.Combine(home, "360网址采集")).FullName;
+        string script = "const pairKey = '" + Convert.ToBase64String(Portable.Random(32)) + "';";
+        File.WriteAllText(Path.Combine(oldExt, "pair.js"), script);
+        first.PairBrowser(home);
+        check(File.ReadAllText(Path.Combine(ext, "pair.js")) == script, "旧扩展配对");
+        var upgrade = Path.Combine(temp, "升级");
+        var data = Directory.CreateDirectory(Path.Combine(upgrade, "Data")).FullName;
+        foreach (var f in Directory.EnumerateFiles(Path.Combine(home, Store.Folder)))
+            File.Copy(f, Path.Combine(data, Path.GetFileName(f)));
+        Directory.CreateDirectory(Path.Combine(upgrade, Store.Folder));
+        var migrated = Store.OpenFolder(upgrade, legacy);
+        check(migrated.List().Count(x => x.Error == null) == 2 && migrated.Settings.Visit &&
+            File.Exists(Path.Combine(data, filename)), "绿色包空目录兼容 Data 升级并保留原件");
         Directory.CreateDirectory(dest);
-        foreach (var f in Directory.EnumerateFiles(Path.Combine(home, "Data")))
+        foreach (var f in Directory.EnumerateFiles(Path.Combine(home, Store.Folder)))
             File.Copy(f, Path.Combine(dest, Path.GetFileName(f)));
         var moved = Store.OpenFolder(Path.GetDirectoryName(dest), legacy);
         check(moved.Settings.Startup == sample.Id && moved.Settings.Visit && moved.List().Count() == 2, "便携设置和快照");
+        var newExt = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(dest), Browsers.Extension)).FullName;
+        moved.PairBrowser(Path.GetDirectoryName(dest));
+        check(File.ReadAllText(Path.Combine(newExt, "pair.js")) == script, "换目录保留扩展配对");
         var record = moved.List().Single(s => s.Id == sample.Id);
         var ids = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid()).ToArray();
         bool refused = false;
-        try { MainView.Remap(record, ids.Take(1).ToArray()); } catch { refused = true; }
-        MainView.Remap(record, ids);
+        try { global::Restore.Remap(record, ids.Take(1).ToArray()); } catch { refused = true; }
+        global::Restore.Remap(record, ids);
         check(refused && record.Items.All(i => i.Desktop == ids[i.Number - 1]) &&
             record.Images.All(i => ids.Contains(i.Desktop)), "迁移桌面和截图");
         int calls = 0, ticks = 0;

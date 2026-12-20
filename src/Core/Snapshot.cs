@@ -81,6 +81,8 @@ class Snapshot
     public Guid Id = Guid.NewGuid();
     [DataMember]
     public int Version = 1, Revision;
+    [DataMember(EmitDefaultValue = false)]
+    public int DesktopCount;
     [DataMember]
     public string Name;
     [DataMember]
