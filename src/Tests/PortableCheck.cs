@@ -10,6 +10,64 @@ using System.Windows.Shell;
 
 static class PortableCheck
 {
+    // 构造 v0.9 至 v0.11 的测试数据，生产代码不再生成这种格式。
+    static byte[] OldRecord(byte[] plain, byte[] key)
+    {
+        using var aes = Aes.Create();
+        aes.Key = key.Take(32).ToArray();
+        using var encrypt = aes.CreateEncryptor();
+        var cipher = encrypt.TransformFinalBlock(plain, 0, plain.Length);
+        var payload = new byte[] { 1 }.Concat(aes.IV).Concat(cipher).ToArray();
+        using var mac = new HMACSHA256(key.Skip(32).ToArray());
+        return payload.Concat(mac.ComputeHash(payload)).ToArray();
+    }
+
+    static void CheckUpgrade(string temp, Snapshot sample, byte[] plain, Action<bool, string> check)
+    {
+        var home = Directory.CreateDirectory(Path.Combine(temp, "便携旧版")).FullName;
+        var root = Directory.CreateDirectory(Path.Combine(home, Store.Folder)).FullName;
+        var name = sample.Id.ToString("N") + ".snap";
+        var file = Path.Combine(root, name);
+        var key = Portable.Random(64);
+        var keyPath = Path.Combine(root, Portable.LegacyKey);
+        var pair = Portable.Random(32);
+        var original = OldRecord(plain, key);
+        File.WriteAllBytes(file, original);
+        File.WriteAllBytes(file + ".bak", original);
+        File.WriteAllBytes(Path.Combine(root, "浏览器配对.dat"), OldRecord(pair, key));
+        using (var stream = File.Create(Path.Combine(root, "settings.json")))
+            new DataContractJsonSerializer(typeof(Preferences)).WriteObject(stream, new Preferences {
+                Startup = sample.Id, Visit = true, Approval = Portable.Approve(sample.Id, true, key)
+            });
+
+        foreach (var missing in new[] { true, false })
+        {
+            if (!missing) File.WriteAllBytes(keyPath, Portable.Random(64));
+            var broken = new Store(root);
+            check(broken.Settings.Startup == Guid.Empty && broken.List().Single(x => x.Id == sample.Id).Error != null &&
+                File.ReadAllBytes(file).SequenceEqual(original), "旧资料不全隔离原件");
+            broken.Save(new Snapshot { Name = "仍可新建" + missing, Items = sample.Items });
+            check(File.Exists(keyPath) != missing, "不创建或重置旧密钥");
+        }
+        File.WriteAllBytes(keyPath, key);
+        var upgraded = Store.OpenFolder(home, "");
+        check(!File.Exists(keyPath) && Directory.GetFiles(root, "升级前备份-*.zip").Length == 1 &&
+            upgraded.Settings.Startup == sample.Id && upgraded.Settings.Visit, "旧版备份和授权迁移");
+        var ext = Directory.CreateDirectory(Path.Combine(home, Browsers.Extension)).FullName;
+        upgraded.PairBrowser(home);
+        check(File.ReadAllText(Path.Combine(ext, "pair.js")).Contains(Convert.ToBase64String(pair)), "旧版配对转换");
+        var clean = new Store(root);
+        check(clean.List().Count(x => x.Error == null) == 3 && clean.Settings.Startup == sample.Id, "无密钥重启");
+        clean.Undo(clean.List().Single(x => x.Id == sample.Id));
+        check(new Store(root).Settings.Startup == sample.Id, "撤销同步更新授权");
+        var single = Directory.CreateDirectory(Path.Combine(temp, "单独带走")).FullName;
+        File.Copy(file, Path.Combine(single, name));
+        var moved = new Store(single);
+        check(moved.List().Single().Name == sample.Name && Directory.GetFiles(single).Length == 1, "单文件直接回读");
+        File.Copy(file + ".bak", file, true);
+        check(new Store(root).Settings.Startup == Guid.Empty, "目标替换暂停自动执行");
+    }
+
     public static void Run(string temp, Snapshot sample, Action<bool, string> check)
     {
         var legacy = Directory.CreateDirectory(Path.Combine(temp, "旧版本")).FullName;
@@ -19,6 +77,7 @@ static class PortableCheck
         var path = Path.Combine(legacy, filename);
         using var m = new MemoryStream();
         new DataContractJsonSerializer(typeof(Snapshot)).WriteObject(m, sample);
+        CheckUpgrade(temp, sample, m.ToArray(), check);
         var old = ProtectedData.Protect(m.ToArray(), null, DataProtectionScope.CurrentUser);
         File.WriteAllBytes(path, old);
         File.WriteAllBytes(path + ".bak", old);

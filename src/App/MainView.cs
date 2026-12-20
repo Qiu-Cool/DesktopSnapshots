@@ -98,7 +98,7 @@ sealed partial class MainView : Window
     public MainView(Store data)
     {
         store = data;
-        Title = "桌面快照 v0.11";
+        Title = "桌面快照 v0.12";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Width = Math.Min(1100, SystemParameters.WorkArea.Width);
         Height = Math.Min(770, SystemParameters.WorkArea.Height);

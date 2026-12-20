@@ -61,7 +61,7 @@ static class Checks
                 "隔离浏览器快照回读不一致");
             return "通过　同轮采集 360、Edge 同标题窗口，各两个网址，参数与锚点正确" +
                 (two ? "，360 双窗口连续两次核对" : windows.Count == 2 ? "" : limited != null ? "，Chrome 未自动连接，仅保留布局" : "，Chrome 双标签") +
-                "，默认勾选、加密回读与匹配通过";
+                "，默认勾选、回读与匹配通过";
         }
         if (mode == "--auto-check")
         {
@@ -199,7 +199,7 @@ static class Checks
         var browserStore = new Store(Path.Combine(dir, "多浏览器"));
         browserStore.Save(new Snapshot { Name = "多浏览器", Items = mixed.ToList() });
         var savedBrowsers = browserStore.List().Single().Items;
-        Assert(mixed.All(i => Plan.Match(i, savedBrowsers) != null), "多浏览器加密回读");
+        Assert(mixed.All(i => Plan.Match(i, savedBrowsers) != null), "多浏览器回读");
         var layout = new Item { Type = "应用", Path = "msedge" };
         var pageOnly = new[] { edge };
         var together = new List<Item> { layout, edge };
@@ -235,7 +235,7 @@ static class Checks
         Assert(new[] { "file:///C:/", "javascript:0", "https://user:pass@a.test/", "https://a.test/\" --flag", "https://a.test/\n", "--app" }.All(u => !Plan.SafeUrl(u)), "网址过滤");
         var webStore = new Store(Path.Combine(dir, "网址"));
         webStore.Save(new Snapshot { Name = "网址", Items = new List<Item> { a, b2 } });
-        Assert(webStore.List().Single().Items[0].Urls.SequenceEqual(a.Urls), "网址加密往返");
+        Assert(webStore.List().Single().Items[0].Urls.SequenceEqual(a.Urls), "网址单文件往返");
         BrowserTabs.Assign(new[] { a, b2 }, groupsForTest, h => "甲 - 360");
         Assert(!a.HasUrls && !b2.HasUrls, "同标题不猜测");
         a.Rect = new Rectangle(0, 0, 800, 600);
@@ -317,12 +317,12 @@ static class Checks
             front.Icon = icon;
             fullStore.Save(new Snapshot { Name = "整屏", Images = new List<Preview> { preview }, Items = new List<Item> { front } });
             var copy = fullStore.List().Single();
-            Assert(copy.Images[0].Image.SequenceEqual(preview.Image) && copy.Items[0].Icon.SequenceEqual(icon), "整屏图标加密往返");
+            Assert(copy.Images[0].Image.SequenceEqual(preview.Image) && copy.Items[0].Icon.SequenceEqual(icon), "整屏图标单文件往返");
         }
         snap.Images.Add(pic);
         store.Save(snap);
         var restored = store.List().Single();
-        Assert(restored.Error == null && restored.Groups.Count() == 4 && restored.Items.First().Rect == front.Rect && restored.Images[0].Image.SequenceEqual(pic.Image), "加密往返 " + restored.Error);
+        Assert(restored.Error == null && restored.Groups.Count() == 4 && restored.Items.First().Rect == front.Rect && restored.Images[0].Image.SequenceEqual(pic.Image), "单文件往返 " + restored.Error);
         restored.Images.Clear();
         restored.Items.RemoveAt(0);
         store.Save(restored);
@@ -346,6 +346,6 @@ static class Checks
         PortableCheck.Run(dir, snap, Assert);
         RecoveryCheck.Run(dir, Assert);
         VisualCheck.Run(root);
-        return "通过　桌面按需补建与编号归位、Data 与配对迁移、同标题按位置核对、Win10/11 接口分支与兼容模式保护、便携迁移和设置、启动指定与取消、交接跳过、桌面重绑、标题栏图标、三路并行与资源互斥、取消与失败隔离、旧版页表兼容、隐藏表拒绝、同路径双文件夹分配与补开、重试保留成功窗、有道启动限制、微信隐藏主窗与唤起回退、绘制重试、单窗预览、微信进程分流、桌面往返与中断、PPT 调序和删页、双 Codex、全选控件、Office 路径、多浏览器同标题与断连隔离、顶栏与负坐标背景、图标、微信灰窗识别、360 自动加载参数、默认名称与重名、微信与浏览器旧记录、分窗口网址匹配、网址过滤与加密、启动参数、界面离屏渲染、副屏缩放、桌面 1/3、三桌面、四桌面、同名区分、歧义拒绝、遮挡像素、最小化、缺图、加密往返、覆盖、关闭截图、还原、过期写入和坏记录隔离";
+        return "通过　免密钥存取、旧快照与配对转换、启动授权核对、桌面按需补建与编号归位、Data 与配对迁移、同标题按位置核对、Win10/11 接口分支与兼容模式保护、便携迁移和设置、启动指定与取消、交接跳过、桌面重绑、标题栏图标、三路并行与资源互斥、取消与失败隔离、旧版页表兼容、隐藏表拒绝、同路径双文件夹分配与补开、重试保留成功窗、有道启动限制、微信隐藏主窗与唤起回退、绘制重试、单窗预览、微信进程分流、桌面往返与中断、PPT 调序和删页、双 Codex、全选控件、Office 路径、多浏览器同标题与断连隔离、顶栏与负坐标背景、图标、微信灰窗识别、360 自动加载参数、默认名称与重名、微信与浏览器旧记录、分窗口网址匹配、网址过滤与保存、启动参数、界面离屏渲染、副屏缩放、桌面 1/3、三桌面、四桌面、同名区分、歧义拒绝、遮挡像素、最小化、缺图、单文件往返、覆盖、关闭截图、还原、过期写入和坏记录隔离";
     }
 }

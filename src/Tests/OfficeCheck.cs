@@ -61,6 +61,6 @@ static class OfficeCheck
             OfficeWindows.Resolve(i.H, i.Type, w => OfficeWindows.ReadPosition(i, w));
             if (!refused || i.Position != saved.Position) throw new Exception(i.Type + " 缺页或缺表误跳");
         }
-        return "通过　隔离 Word 第 3 页、Excel 核对 明细，完整路径、加密回读、切回首页和首表后恢复并核验，缺页和缺表未误跳";
+        return "通过　隔离 Word 第 3 页、Excel 核对 明细，完整路径、回读、切回首页和首表后恢复并核验，缺页和缺表未误跳";
     }
 }

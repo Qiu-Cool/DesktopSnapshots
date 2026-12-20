@@ -3,7 +3,6 @@ using System.IO;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.Serialization.Json;
-using System.Security.Cryptography;
 
 sealed partial class Store
 {
@@ -13,6 +12,7 @@ sealed partial class Store
         root = path;
         Directory.CreateDirectory(path);
         portable = new Portable(root);
+        UpgradeLegacy();
         LoadSettings();
     }
 
@@ -51,7 +51,7 @@ sealed partial class Store
                 {
                     Id = id,
                     Name = "无法读取的快照",
-                    Error = "损坏、密钥不匹配或格式过新。已禁止覆盖。"
+                    Error = "文件损坏、旧版资料不全或格式过新。已禁止覆盖。"
                 };
             }
 
@@ -74,9 +74,14 @@ sealed partial class Store
         using var m = new MemoryStream();
         var json = new DataContractJsonSerializer(typeof(Snapshot));
         json.WriteObject(m, s);
-        var sealedData = portable.Seal(m.ToArray());
-        Decode(portable.Open(sealedData), s.Id);
-        Portable.Write(path, sealedData, exists ? path + ".bak" : null);
+        var data = Portable.Pack(m.ToArray());
+        Decode(portable.Open(data), s.Id);
+        Portable.Write(path, data, exists ? path + ".bak" : null);
+        if (Settings.Startup == s.Id)
+        {
+            try { Configure(s.Id, Settings.Visit); }
+            catch { Settings = new Preferences(); Notice = "快照已保存，请重新选择启动快照。"; }
+        }
     }
 
     public void Undo(Snapshot current)

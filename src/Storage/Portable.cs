@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 
-// 密钥随目录迁移。拿到整个目录的人也能读取内容。
+// 新格式独立存放。仅在升级旧数据时使用原密钥。
 sealed class Portable
 {
     readonly byte[] key;
@@ -29,40 +29,42 @@ sealed class Portable
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
+    public const string LegacyKey = "portable.key";
+    public bool CanUpgrade => key != null;
+
     public Portable(string root)
     {
-        var path = Path.Combine(root, "portable.key");
-        if (!File.Exists(path))
+        var path = Path.Combine(root, LegacyKey);
+        try
         {
-            if (Directory.EnumerateFiles(root, "*.snap*").Any() || File.Exists(Path.Combine(root, "settings.json")))
-                throw new IOException("快照存放处缺少 portable.key，请从同一份备份还原密钥。");
-            Write(path, Random(64));
+            if (File.Exists(path) && new FileInfo(path).Length == 64)
+                key = File.ReadAllBytes(path);
         }
-        key = File.ReadAllBytes(path);
-        if (key.Length != 64) throw new IOException("快照存放处内的便携密钥损坏。");
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
     }
 
-    // .NET Framework 4.8，独立的加密和认证密钥。先校验整个封包，再解密。
-    public byte[] Seal(byte[] plain)
+    // 版本 2 不加密。文件内的校验仅用于识别损坏，不依赖外部文件。
+    public static byte[] Pack(byte[] plain)
     {
-        using var aes = Aes.Create();
-        aes.Key = key.Take(32).ToArray();
-        aes.GenerateIV();
-        using var encrypt = aes.CreateEncryptor();
-        using var output = new MemoryStream();
-        output.WriteByte(1);
-        output.Write(aes.IV, 0, 16);
-        var data = encrypt.TransformFinalBlock(plain, 0, plain.Length);
-        output.Write(data, 0, data.Length);
-        using var mac = new HMACSHA256(key.Skip(32).ToArray());
-        var tag = mac.ComputeHash(output.GetBuffer(), 0, (int)output.Length);
-        output.Write(tag, 0, tag.Length);
-        return output.ToArray();
+        using var sha = SHA256.Create();
+        var output = new byte[33 + plain.Length];
+        output[0] = 2;
+        sha.ComputeHash(plain).CopyTo(output, 1);
+        plain.CopyTo(output, 33);
+        return output;
     }
 
     public byte[] Open(byte[] data)
     {
-        if (data.Length < 65 || data[0] != 1) throw new InvalidDataException();
+        if (data.Length > 33 && data[0] == 2)
+        {
+            using var sha = SHA256.Create();
+            var plain = new byte[data.Length - 33];
+            Buffer.BlockCopy(data, 33, plain, 0, plain.Length);
+            if (!sha.ComputeHash(plain).SequenceEqual(data.Skip(1).Take(32))) throw new InvalidDataException();
+            return plain;
+        }
+        if (!CanUpgrade || data.Length < 65 || data[0] != 1) throw new InvalidDataException();
         using var mac = new HMACSHA256(key.Skip(32).ToArray());
         int end = data.Length - 32;
         var tag = mac.ComputeHash(data, 0, end);
@@ -76,18 +78,24 @@ sealed class Portable
         return decrypt.TransformFinalBlock(data, 17, end - 17);
     }
 
-    public string Approve(Guid target, bool visit) => Convert.ToBase64String(ProtectedData.Protect(
-        target.ToByteArray().Concat(BitConverter.GetBytes(visit)).ToArray(), key, DataProtectionScope.CurrentUser));
+    static byte[] Consent(Guid target, bool visit) =>
+        target.ToByteArray().Concat(BitConverter.GetBytes(visit)).ToArray();
 
-    public bool Trusted(Preferences p)
+    public static string Approve(Guid target, bool visit, byte[] context) => Convert.ToBase64String(
+        ProtectedData.Protect(Consent(target, visit), context, DataProtectionScope.CurrentUser));
+
+    public static bool Trusted(Preferences p, byte[] context)
     {
         try
         {
-            return ProtectedData.Unprotect(Convert.FromBase64String(p.Approval), key, DataProtectionScope.CurrentUser)
-                .SequenceEqual(p.Startup.ToByteArray().Concat(BitConverter.GetBytes(p.Visit)));
+            return ProtectedData.Unprotect(Convert.FromBase64String(p.Approval), context, DataProtectionScope.CurrentUser)
+                .SequenceEqual(Consent(p.Startup, p.Visit));
         }
         catch (Exception) { return false; }
     }
+
+    public bool LegacyTrusted(Preferences p) => CanUpgrade && Trusted(p, key);
+
 }
 
 [DataContract]
@@ -105,14 +113,28 @@ sealed partial class Store
     public string Notice { get; private set; }
     public Preferences Settings { get; private set; } = new();
 
+    // 绑定本机账户和选中的文件内容，替换同名文件不能触发自动恢复。
+    byte[] StartupContext(Guid target)
+    {
+        using var sha = SHA256.Create();
+        if (target == Guid.Empty) return sha.ComputeHash(target.ToByteArray());
+        using var file = File.OpenRead(FileOf(target));
+        return sha.ComputeHash(file);
+    }
+
+    Preferences ReadSettings()
+    {
+        using var input = File.OpenRead(SettingsFile);
+        return (Preferences)new DataContractJsonSerializer(typeof(Preferences)).ReadObject(input);
+    }
+
     void LoadSettings()
     {
         if (!File.Exists(SettingsFile)) return;
         try
         {
-            using var input = File.OpenRead(SettingsFile);
-            var p = (Preferences)new DataContractJsonSerializer(typeof(Preferences)).ReadObject(input);
-            if (!portable.Trusted(p))
+            var p = ReadSettings();
+            if (!Portable.Trusted(p, StartupContext(p.Startup)))
             {
                 Notice = "账户或设置有变化，已暂停启动恢复和自动切换桌面。请核对快照后重新勾选。";
                 return;
@@ -124,7 +146,7 @@ sealed partial class Store
 
     public void Configure(Guid startup, bool visit)
     {
-        var p = new Preferences { Startup = startup, Visit = visit, Approval = portable.Approve(startup, visit) };
+        var p = new Preferences { Startup = startup, Visit = visit, Approval = Portable.Approve(startup, visit, StartupContext(startup)) };
         using var stream = new MemoryStream();
         new DataContractJsonSerializer(typeof(Preferences)).WriteObject(stream, p);
         Portable.Write(SettingsFile, stream.ToArray());
@@ -157,7 +179,7 @@ sealed partial class Store
         if (key?.Length != 32)
         {
             key = ReadPair(legacy) ?? ReadPair(pair) ?? Portable.Random(32);
-            Portable.Write(saved, portable.Seal(key));
+            if (!File.Exists(saved)) Portable.Write(saved, Portable.Pack(key));
         }
         string script = "const pairKey = '" + Convert.ToBase64String(key) + "';";
         if (!File.Exists(pair) || File.ReadAllText(pair) != script)
@@ -178,14 +200,13 @@ sealed partial class Store
                 foreach (var file in Directory.EnumerateFiles(old))
                 {
                     var name = Path.GetFileName(file);
-                    if (name != "portable.key" && name != "settings.json" && name != "浏览器配对.dat" &&
+                    if (name != Portable.LegacyKey && name != "settings.json" && name != "浏览器配对.dat" &&
                         !name.EndsWith(".snap", StringComparison.OrdinalIgnoreCase) &&
                         !name.EndsWith(".snap.bak", StringComparison.OrdinalIgnoreCase)) continue;
                     File.Copy(file, Path.Combine(stage, name));
                 }
                 if (Directory.EnumerateFiles(stage).Any())
                 {
-                    _ = new Portable(stage);
                     if (Directory.Exists(root)) Directory.Delete(root, false);
                     Directory.Move(stage, root);
                     return new Store(root);
@@ -207,7 +228,7 @@ sealed partial class Store
                 var bytes = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
                 Decode(bytes, id);
                 var dest = store.FileOf(id) + (backup ? ".bak" : "");
-                if (!File.Exists(dest)) Portable.Write(dest, store.portable.Seal(bytes));
+                if (!File.Exists(dest)) Portable.Write(dest, Portable.Pack(bytes));
                 if (!backup) count++;
             }
             catch (Exception) { errors++; }

@@ -5,7 +5,7 @@ using System.Windows;
 using System.Threading;
 using System.Runtime.InteropServices;
 
-[assembly: System.Reflection.AssemblyVersion("0.11.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.12.0.0")]
 [assembly: System.Reflection.AssemblyProduct("桌面快照")]
 [assembly: System.Reflection.AssemblyTitle("桌面快照")]
 

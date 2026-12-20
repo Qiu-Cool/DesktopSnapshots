@@ -35,6 +35,4 @@ try {
     }
 } finally { $check.Dispose() }
 [IO.File]::Move($tmp,$package,$true)
-$hash = (Get-FileHash -LiteralPath $package).Hash.ToLowerInvariant()
-"$hash  $(Split-Path $package -Leaf)" | Set-Content -LiteralPath "$package.sha256" -Encoding ascii
-"$package  SHA256 $hash"
+$package

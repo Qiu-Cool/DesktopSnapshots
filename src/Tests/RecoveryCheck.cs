@@ -81,7 +81,7 @@ static class RecoveryCheck
         var store = new Store(Path.Combine(dir, "定位"));
         store.Save(new Snapshot { Name = "定位测试", Items = new List<Item> { ppt } });
         var copy = store.List().Single().Items.Single();
-        check(copy.SlideId == 567 && copy.SlideNumber == 23 && copy.Thumbnail == ppt.Thumbnail, "页信息与单图加密读写");
+        check(copy.SlideId == 567 && copy.SlideNumber == 23 && copy.Thumbnail == ppt.Thumbnail, "页信息与单图读写");
         using (var thumb = new Bitmap(new MemoryStream(Convert.FromBase64String(copy.Thumbnail))))
             check(thumb.Width == 960 && thumb.Height <= 640, "缩略图尺寸");
         check(OfficeWindows.GoToSlide(copy, w) && view.Page == 17, "按幻灯片 ID 而非旧页序定位");

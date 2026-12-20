@@ -6,7 +6,7 @@ $root=Split-Path $PSScriptRoot
 $target=Join-Path $root 'dist'
 [void][IO.Directory]::CreateDirectory($target)
 $refs=[Microsoft.CodeAnalysis.MetadataReference[]]@(
- foreach($name in 'mscorlib','Accessibility','System','System.Core','System.Xml','System.Drawing','System.Windows.Forms','Microsoft.CSharp','System.Runtime.Serialization','System.Security','WPF\PresentationCore','WPF\PresentationFramework','WPF\WindowsBase','System.Xaml'){
+ foreach($name in 'mscorlib','Accessibility','System','System.Core','System.Xml','System.IO.Compression','System.Drawing','System.Windows.Forms','Microsoft.CSharp','System.Runtime.Serialization','System.Security','WPF\PresentationCore','WPF\PresentationFramework','WPF\WindowsBase','System.Xaml'){
   [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile((Join-Path $framework "$name.dll"))
  }
 )
