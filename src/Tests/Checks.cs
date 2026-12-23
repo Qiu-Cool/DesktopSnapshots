@@ -14,6 +14,7 @@ static class Checks
 
     public static string Run(string mode, string root)
     {
+        if (mode == "--startup-check") return StartupCheck.Run(root);
         if (mode == "--office-check")
             return OfficeCheck.Run(root);
         if (mode == "--multi-check")
@@ -33,6 +34,12 @@ static class Checks
                 var h = new IntPtr(long.Parse(value));
                 var sample = new Item { H = h, Pid = Native.Pid(h), Desktop = desktop, Number = 1 };
                 using var process = System.Diagnostics.Process.GetProcessById(sample.Pid);
+                Adapters.RememberWindow(sample, process);
+                if (Native.Title(h).StartsWith("快照示例二"))
+                {
+                    sample.Desktop = Guid.NewGuid();
+                    sample.Number = 2;
+                }
                 Assert(expected.ContainsKey(process.ProcessName) && Native.Title(h).StartsWith("快照示例") &&
                     Adapters.Resolve(sample, process.ProcessName, Native.Class(h)) && sample.IsBrowser &&
                     MainView.Choice(sample).IsChecked == true, "隔离浏览器窗口未能识别");
@@ -59,8 +66,22 @@ static class Checks
             var copy = testStore.List().Single();
             Assert(copy.Items.Count == windows.Count && copy.Items.All(i => Plan.Match(i, windows)?.HasUrls == i.HasUrls),
                 "隔离浏览器快照回读不一致");
+            if (two)
+            {
+                var pair = windows.Where(i => i.Path.Equals("360ChromeX", StringComparison.OrdinalIgnoreCase)).ToArray();
+                Assert(pair.All(x => x.WindowToken != null) && pair[0].WindowToken != pair[1].WindowToken, "独立原窗标记");
+                (pair[0].Desktop, pair[1].Desktop) = (pair[1].Desktop, pair[0].Desktop);
+                foreach (var saved in copy.Items.Where(i => i.Same(pair[0])))
+                {
+                    var match = Plan.Instance(saved, copy.Items, windows.AsEnumerable().Reverse());
+                    Assert(match != null && match.Desktop != saved.Desktop && match.WindowToken == saved.WindowToken,
+                        "双 360 交换模拟桌面后应按网址找回");
+                    saved.WindowToken = null;
+                    Assert(Plan.Instance(saved, copy.Items, windows) == match, "双 360 旧记录应按网址找回");
+                }
+            }
             return "通过　同轮采集 360、Edge 同标题窗口，各两个网址，参数与锚点正确" +
-                (two ? "，360 双窗口连续两次核对" : windows.Count == 2 ? "" : limited != null ? "，Chrome 未自动连接，仅保留布局" : "，Chrome 双标签") +
+                (two ? "，360 双窗口连续两次核对，交换模拟桌面并清除原窗标记后匹配正确" : windows.Count == 2 ? "" : limited != null ? "，Chrome 未自动连接，仅保留布局" : "，Chrome 双标签") +
                 "，默认勾选、回读与匹配通过";
         }
         if (mode == "--auto-check")
@@ -95,6 +116,15 @@ static class Checks
         if (mode != "--check")
             throw new Exception("此验证模式未启用");
         var dir = Path.Combine(root, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var result = Regression(root, dir);
+        // 只清理本轮成功验收的模拟数据，失败时保留现场。
+        Directory.Delete(dir, true);
+        return result;
+    }
+
+    static string Regression(string root, string dir)
+    {
         var store = new Store(dir);
         var snap = new Snapshot
         {
@@ -130,13 +160,11 @@ static class Checks
         var b2 = Browser();
         b2.H = new IntPtr(2);
         Assert(a.CanOpen && !a.HasUrls && Adapters.Arguments(a) == "--new-window", "旧浏览器记录");
-        var extension = Directory.CreateDirectory(Path.Combine(dir, Browsers.Extension)).FullName;
-        File.WriteAllText(Path.Combine(extension, "manifest.json"), "{}");
-        Assert(Adapters.StartArguments(a, extension) == "--new-window", "未配对不加载扩展");
-        File.WriteAllText(Path.Combine(extension, "pair.js"), "");
-        Assert(Adapters.StartArguments(a, extension).StartsWith("--load-extension=\"") &&
-            Adapters.StartArguments(a, extension).EndsWith("浏览器网址采集拓展程序\" --new-window") &&
-            Adapters.StartArguments(wx) == "", "360 自动加载与微信唤起参数");
+        Assert(MainView.ExtensionAddress(a.Path) == "chrome://extensions/" &&
+            MainView.ExtensionAddress("msedge") == "edge://extensions/", "扩展管理地址");
+        var reveal = MainView.SelectExtension();
+        Assert(Path.GetFileName(reveal.FileName) == "explorer.exe" && reveal.Arguments == "/select,\"" +
+            Browsers.Folder + "\"" && !reveal.UseShellExecute && Adapters.Arguments(wx) == "", "选中整个扩展目录与微信唤起参数");
         using (var gray = new Bitmap(480, 640))
         using (var painter = Graphics.FromImage(gray))
         {
@@ -147,7 +175,22 @@ static class Checks
             painter.FillRectangle(Brushes.White, 12, 112, 95, 500);
             Assert(Previews.HasContent(gray), "微信内容区");
         }
-        Assert(new Outcome().Summary == "已恢复", "移除复用与新开计数");
+        var failure = new Outcome();
+        Assert(!failure.Issues().Any(), "正常完成无提示");
+        failure.Failed[a] = "未确认位置";
+        Assert(failure.Issues().Single().Contains("桌面 1") && failure.Issues().Single().Contains("未确认位置"),
+            "黄框包含桌面和原因");
+        failure.Stopped = true;
+        Assert(!failure.Issues().Any() && new Outcome { WeChatUnverified = true }.Issues().Any(), "停止静默，核验不足就地提示");
+        var child = new Item { Type = "应用", Path = "WeChatAppEx" };
+        Assert(!MainView.Choice(child).IsEnabled && child.Hint == "无法存快照" &&
+            a.Hint == "仅窗口无网址", "子窗禁选及旧记录、浏览器文案");
+        var ps = new Item { Type = "应用", Path = "Photoshop" };
+        Assert(Plan.Selectable(ps) && !ps.CanOpen && Plan.Instance(ps, new[] { ps }, new[] { ps }) == ps, "普通应用可复用但不补开");
+        var area = new Rectangle(0, 60, 2880, 1740);
+        var off = new Item { Normal = new Rectangle(1718, -95, 1274, 1231), WorkArea = area };
+        Assert(Native.Target(off, area, new[] { area }) == new Rectangle(1718, 60, 1274, 1231), "顶栏越界只修正纵坐标");
+        Assert(Native.Target(off, area, new[] { area, new Rectangle(0, -1800, 2880, 1800) }) == off.Normal, "上方副屏保留负坐标");
         var groupsForTest = new[] {
             new BrowserTabs.Group { Browser = "360ChromeX", title = "甲", urls = new[] { "https://example.org/Ab", "https://example.org/?q=1&b=2" }, total = 2 },
             new BrowserTabs.Group { Browser = "360ChromeX", title = "乙", urls = new[] { "https://example.org/ab" }, total = 1 }
@@ -193,8 +236,8 @@ static class Checks
         var chromePages = new BrowserTabs.Group { Browser = "chrome", title = "甲", urls = new[] { "https://example.org/chrome" }, total = 1 };
         BrowserTabs.Assign(mixed, new[] { chromePages, edgePages }, h => "甲 - 示例");
         Assert(edge.Urls.Single() == edgePages.urls[0] && chrome.Urls.Single() == chromePages.urls[0] &&
-            !edge.Same(chrome) && Adapters.StartArguments(edge).Contains("--new-window") &&
-            Adapters.StartArguments(chrome).Contains(chrome.Urls[0]) && !Browsers.Supports(@"D:\chrome.exe"),
+            !edge.Same(chrome) && Adapters.Arguments(edge).Contains("--new-window") &&
+            Adapters.Arguments(chrome).Contains(chrome.Urls[0]) && !Browsers.Supports(@"D:\chrome.exe"),
             "同标题跨浏览器隔离与启动");
         var browserStore = new Store(Path.Combine(dir, "多浏览器"));
         browserStore.Save(new Snapshot { Name = "多浏览器", Items = mixed.ToList() });
@@ -249,10 +292,16 @@ static class Checks
         b2.Rect = a.Rect;
         BrowserTabs.Assign(new[] { a, b2 }, sameTitle, h => "甲 - 360");
         Assert(!a.HasUrls && !b2.HasUrls, "同标题重叠拒绝误配");
+        sameTitle[1].urls = sameTitle[0].urls;
+        sameTitle[0].left = 0;
+        BrowserTabs.Assign(new[] { a, b2 }, sameTitle, h => "甲 - 360");
+        Assert(a.HasUrls && b2.HasUrls && a.Urls.SequenceEqual(b2.Urls), "同标题重叠但整组网址相同");
+        BrowserTabs.Assign(new[] { a }, sameTitle, h => "甲 - 360");
+        Assert(!a.HasUrls, "同组网址窗口数量不符不猜");
         BrowserTabs.Assign(new[] { a }, null, h => "", new HashSet<string> { a.Path });
-        Assert(!a.HasUrls && a.Hint.Contains("重新加载"), "扩展配对失败提示");
+        Assert(!a.HasUrls && a.Hint == "仅窗口无网址" && a.WebNotice.Contains("重新加载"), "扩展配对失败提示");
         BrowserTabs.Assign(new[] { a }, null, h => "", new HashSet<string> { "msedge" });
-        Assert(!a.HasUrls && a.Hint.Contains("Edge") && a.Hint.Contains("360"), "插件装在其他浏览器");
+        Assert(!a.HasUrls && a.WebNotice.Contains("Edge") && a.WebNotice.Contains("360"), "插件装在其他浏览器");
         var back = Add(1, 1, @"D:\乙\数据.xlsx", 0);
         Add(3, 2, "测试三", 12);
         Assert(snap.Groups.Select(g => g.First().Number).SequenceEqual(new[] { 1, 3 }), "桌面序号");
@@ -340,12 +389,63 @@ static class Checks
         }
 
         Assert(stale, "旧版本写入");
-        File.WriteAllText(Path.Combine(dir, Guid.NewGuid().ToString("N") + ".snap"), "损坏");
+        var live = store.List().Single();
+        var saved = live.Saved;
+        var backup = store.BackupOf(live.Id);
+        var previous = File.ReadAllBytes(backup);
+        var other = new Snapshot { Name = "Other", Items = live.Items };
+        store.Save(other);
+        store.Configure(live.Id);
+        void Reject(Action action, string reason)
+        {
+            try { action(); }
+            catch (Exception) { return; }
+            throw new Exception(reason);
+        }
+        Reject(() => store.Rename(live, "  "), "不允许空白名称");
+        Reject(() => store.Rename(live, " other "), "不允许重名");
+        store.Rename(live, " 新名称 ");
+        Reject(() => store.Rename(restored, "过期"), "不允许过期改名");
+        Reject(() => store.Delete(restored), "不允许过期删除");
+        var reopened = new Store(dir);
+        var renamed = reopened.List().Single(s => s.Id == live.Id);
+        Assert(renamed.Name == "新名称" && renamed.Saved == saved && renamed.Revision == live.Revision &&
+            reopened.Settings.Startup == live.Id && renamed.Images.Single().Image.SequenceEqual(pic.Image) &&
+            File.ReadAllBytes(backup).SequenceEqual(previous), "改名保留内容、备份和启动授权");
+        reopened.Delete(other);
+        Assert(reopened.Settings.Startup == live.Id && reopened.List().Single().Id == live.Id, "删除非启动项");
+        reopened.Delete(renamed);
+        var empty = new Store(dir);
+        Assert(!empty.List().Any() && empty.Settings.Startup == Guid.Empty && empty.Notice == null &&
+            !File.Exists(backup) && !Directory.Exists(Path.Combine(dir, Store.Folder, "已删除")) &&
+            !File.Exists(Path.Combine(dir, Store.Local, "settings.json")), "删除及启动设置清理");
+
+        File.WriteAllText(Path.Combine(dir, Store.Folder, Guid.NewGuid().ToString("N") + ".snap"), "损坏");
         Assert(store.List().Count(x => x.Error != null) == 1, "隔离损坏记录");
+        Assert(MainView.CaptureModes(false).SequenceEqual(new[] { "完整桌面", "只截勾选窗口", "不保存截图" }) &&
+            MainView.CaptureModes(true).First() == "当前桌面", "截图三选项");
+        const string pdfPath = @"D:\甲\笔记.pdf", pdfTitle = "笔记.pdf - 福昕高级PDF编辑器";
+        var pdf = new Item { Type = "PDF", Path = pdfPath, Desktop = ids[0], Number = 1, Normal = front.Normal };
+        var otherPdf = new Item { Type = "PDF", Path = @"D:\乙\笔记.pdf" };
+        var oldFoxit = new Item { Type = "应用", Path = Foxit.App };
+        Assert(Foxit.Match(pdfTitle, new[] { @"D:\另一个.pdf", pdfPath, pdfPath }) == pdfPath &&
+            Foxit.Match(pdfTitle, new[] { pdfPath, otherPdf.Path }) == null &&
+            Foxit.Match(pdfTitle, new[] { @"\\共享\笔记.pdf" }) == null &&
+            !Adapters.Allowed("PDF", @"D:\甲\笔记.pdf.exe") && !Adapters.Allowed("PDF", @"D:\文件:笔记.pdf") &&
+            !Foxit.NeedsSeparateWindow(new[] { edge }) && Foxit.NeedsSeparateWindow(new[] { otherPdf }) &&
+            Foxit.NeedsSeparateWindow(new[] { oldFoxit }) &&
+            oldFoxit.Hint == "需手动打开" && !oldFoxit.CanOpen && Plan.Match(oldFoxit, new[] { pdf }) == pdf &&
+            Plan.Match(pdf, new[] { otherPdf, oldFoxit }) == null, "福昕路径核对和布局兼容");
+        var pdfStore = new Store(Path.Combine(dir, "PDF验证"));
+        pdfStore.Save(new Snapshot { Name = "PDF", Items = { pdf } });
+        var doc = pdfStore.List().Single().Items.Single();
+        Assert(doc.CanOpen && doc.Position == null && Plan.Match(doc, new[] { otherPdf, pdf }) == pdf,
+            "福昕文件回读及同名核对");
+        DesignCheck.Run(dir, Assert);
         DesktopCheck.Run(Assert);
         PortableCheck.Run(dir, snap, Assert);
         RecoveryCheck.Run(dir, Assert);
-        VisualCheck.Run(root);
-        return "通过　免密钥存取、旧快照与配对转换、启动授权核对、桌面按需补建与编号归位、Data 与配对迁移、同标题按位置核对、Win10/11 接口分支与兼容模式保护、便携迁移和设置、启动指定与取消、交接跳过、桌面重绑、标题栏图标、三路并行与资源互斥、取消与失败隔离、旧版页表兼容、隐藏表拒绝、同路径双文件夹分配与补开、重试保留成功窗、有道启动限制、微信隐藏主窗与唤起回退、绘制重试、单窗预览、微信进程分流、桌面往返与中断、PPT 调序和删页、双 Codex、全选控件、Office 路径、多浏览器同标题与断连隔离、顶栏与负坐标背景、图标、微信灰窗识别、360 自动加载参数、默认名称与重名、微信与浏览器旧记录、分窗口网址匹配、网址过滤与保存、启动参数、界面离屏渲染、副屏缩放、桌面 1/3、三桌面、四桌面、同名区分、歧义拒绝、遮挡像素、最小化、缺图、单文件往返、覆盖、关闭截图、还原、过期写入和坏记录隔离";
+        VisualCheck.Run(root, dir);
+        return "通过　按名存盘、旧编号迁移、重名和重复副本保护、PS、CAD、AI 多文件模拟及回读、移除单行和上一版、360 账号配置、截图三选项、福昕路径与歧义拒绝、旧布局和 PDF 回读、免密钥存取、旧快照与配对转换、启动授权核对、桌面按需补建与编号归位、Data 与配对迁移、同标题按位置核对、Win10/11 接口分支与兼容模式保护、仅快照迁移、辅助文件分离、删空重启、无升级压缩包、启动指定与取消、交接跳过、桌面重绑、标题栏图标、三路并行与资源互斥、取消与失败隔离、旧版页表兼容、隐藏表拒绝、同路径双文件夹分配与补开、重试保留成功窗、有道启动限制、微信隐藏主窗与唤起回退、绘制重试、单窗预览、微信进程分流、旧开关忽略、扩展目录和脚本自修复、恢复黄框、标题栏越界、子窗禁选、普通应用复用、PPT 调序和删页、双 Codex、全选控件、Office 路径、多浏览器同标题与断连隔离、顶栏与负坐标背景、图标、微信灰窗识别、扩展文件夹选中参数、改名保留备份、删除和启动目标联动、默认名称与重名、微信与浏览器旧记录、分窗口网址匹配、网址过滤与保存、启动参数、灰底绿字标签、界面离屏渲染、副屏缩放、桌面 1/3、三桌面、四桌面、同名区分、歧义拒绝、遮挡像素、最小化、缺图、单文件往返、覆盖、关闭截图、还原、过期写入和坏记录隔离";
     }
 }

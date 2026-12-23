@@ -48,7 +48,7 @@ static class AppIcons
             // 文件夹与旧文档只查询类型图标，不访问文档路径。
             string file = exe ?? (folder ? "Folder" : item.Type switch
             {
-                "Excel" => "data.xlsx", "PPT" => "data.pptx", "Word" => "data.docx", _ => "app.exe"
+                "PDF" => "data.pdf", "Excel" => "data.xlsx", "PPT" => "data.pptx", "Word" => "data.docx", _ => "app.exe"
             });
             SHGetFileInfo(file, folder ? 16u : 128u, out var info, Marshal.SizeOf(typeof(ShellInfo)),
                 exe == null ? 0x110u : 0x100u);

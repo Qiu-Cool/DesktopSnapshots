@@ -16,6 +16,7 @@ __pycache__/
 
 Data/
 快照存放处/
+本机数据/
 *.snap
 *.snap.tmp
 pair.js

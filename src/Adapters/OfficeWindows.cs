@@ -3,6 +3,43 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 
+// 冷启动时框架先出现，文档路径和编辑视图可能晚几轮才可读。
+sealed class OfficeWait
+{
+    readonly Item saved;
+    readonly System.Diagnostics.Stopwatch elapsed = System.Diagnostics.Stopwatch.StartNew();
+    Item previous;
+    bool launched, seenDocument;
+    public bool ShouldLaunch { get; private set; }
+
+    public OfficeWait(Item saved) => this.saved = saved;
+
+    public void Launched()
+    {
+        launched = true;
+        elapsed.Restart();
+    }
+
+    public bool Confirmed(Item live, IEnumerable<Item> windows, bool responding, long? milliseconds = null)
+    {
+        if (live != null && !saved.Same(live)) throw new Exception("文档路径不匹配");
+        bool unknown = windows.Any(x => x.Type == "未识别" && x.Path.StartsWith(saved.Type + "（", StringComparison.Ordinal));
+        seenDocument |= live != null;
+        ShouldLaunch = !launched && !seenDocument && !unknown;
+        if (live != null && responding && previous?.H == live.H && previous.Pid == live.Pid) return true;
+        previous = responding ? live : null;
+        if ((milliseconds ?? elapsed.ElapsedMilliseconds) < 45000) return false;
+        string app = saved.Type == "PPT" ? "PowerPoint" : saved.Type;
+        if (seenDocument)
+            throw new Exception("已找到文档，但窗口尚未稳定，请等加载完成后重试");
+        if (unknown)
+            throw new Exception(app + " 已打开，暂时读不到文件路径，请检查弹窗或退出编辑后重试");
+        if (windows.Any(x => x.Type == saved.Type))
+            throw new Exception(app + " 已打开，未找到路径一致的文件，请核对文件后重试");
+        throw new Exception("未检测到 " + app + " 文档窗口，请手动打开文件后重试");
+    }
+}
+
 // 采集时不激活文档，不使用应用级 ActiveDocument / ActiveWorkbook。
 static class OfficeWindows
 {
@@ -146,7 +183,8 @@ static class OfficeWindows
     public static void RestorePosition(Item saved, Item live, System.Threading.CancellationToken stop = default)
     {
         if (string.IsNullOrEmpty(saved.Position) && !(saved.Type == "PPT" && saved.SlideId > 0)) return;
-        for (int attempt = 0; attempt < 3 && Native.Valid(live); attempt++)
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (Native.Valid(live))
         {
             stop.ThrowIfCancellationRequested();
             bool done = false;
@@ -162,7 +200,8 @@ static class OfficeWindows
             }
             catch (Exception) { /* 等待冷启动中的编辑视图就绪。 */ }
             if (done) return;
-            if (attempt < 2 && stop.WaitHandle.WaitOne(220)) break;
+            if (elapsed.ElapsedMilliseconds >= 3000) break;
+            if (stop.WaitHandle.WaitOne(220)) stop.ThrowIfCancellationRequested();
         }
         throw new Exception("文件已打开，未能定位" + (saved.Type == "Excel" ? "工作表「" + saved.SheetName + "」" : saved.Position ?? "原幻灯片"));
     }

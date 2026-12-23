@@ -39,6 +39,8 @@ static class DesktopCheck
         Restore.Remap(saved, complete);
         assert(saved.Items[0].Desktop == a && saved.Items[1].Desktop == c &&
             Desktops.Complete(complete, 3, Create, null, default) == complete && calls == 1, "补建一个、老快照按编号归位和重复恢复");
+        Restore.Remap(saved, new[] { c, b, a });
+        assert(saved.Items[0].Desktop == c && saved.Items[1].Desktop == a, "原标识仍在但顺序改变时按序号归位");
         saved.DesktopCount = 4;
         assert(Restore.Required(saved) == 4, "保留空桌面");
         void Reject(Func<Guid> createOne, Func<Guid[]> refresh, int count, bool cancel = false)

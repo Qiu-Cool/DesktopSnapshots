@@ -24,14 +24,13 @@ static class BrowserTabs
         public string Browser;
     }
 
-    // 仅在新建、保存及恢复浏览器窗口时短暂接收。只绑定回环地址，不依赖管理员的 HTTP 地址预留。
-    internal static Group[] Receive(CancellationToken stop = default, IEnumerable<string> requested = null, HashSet<string> heard = null)
+    // 采集限时接收。安装向导保持同一个监听，直到连接或用户取消。
+    internal static Group[] Receive(CancellationToken stop = default, IEnumerable<string> requested = null, HashSet<string> heard = null,
+        bool continuous = false, Action onListening = null, int port = 48736)
     {
-        var file = Path.Combine(Browsers.Folder, "pair.js");
-        var key = Convert.FromBase64String(File.ReadAllText(file).Split('\'')[1]);
-        using var mac = new HMACSHA256(key);
+        using var mac = new HMACSHA256(BrowserExtension.Prepare());
         string Sign(string text) => Convert.ToBase64String(mac.ComputeHash(Encoding.UTF8.GetBytes(text)));
-        var server = new TcpListener(IPAddress.Loopback, 48736) { ExclusiveAddressUse = true };
+        var server = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
         var clock = Stopwatch.StartNew();
         var pending = new Dictionary<string, (string Browser, string Origin)>();
         var waiting = new HashSet<string>(requested ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
@@ -39,8 +38,16 @@ static class BrowserTabs
         try
         {
             server.Start(4);
-            while (!stop.IsCancellationRequested && clock.ElapsedMilliseconds < 4500)
+            onListening?.Invoke();
+            while (!stop.IsCancellationRequested)
             {
+                if (clock.ElapsedMilliseconds >= 4500)
+                {
+                    if (!continuous) break;
+                    // 到期仅清除旧的配对请求，避免反复释放、绑定独占端口。
+                    pending.Clear();
+                    clock.Restart();
+                }
                 if (!server.Pending())
                 {
                     stop.WaitHandle.WaitOne(20);
@@ -55,7 +62,7 @@ static class BrowserTabs
                     if (headers == null || !headers.TryGetValue("Origin", out var source) ||
                         !source.StartsWith("chrome-extension://", StringComparison.Ordinal))
                         continue;
-                    var browser = Browsers.Sender((IPEndPoint)client.Client.RemoteEndPoint, 48736);
+                    var browser = Browsers.Sender((IPEndPoint)client.Client.RemoteEndPoint, port);
                     if (browser == null) continue;
                     if (waiting.Count > 0 && !waiting.Contains(browser))
                     {
@@ -104,7 +111,7 @@ static class BrowserTabs
                     using var data = new MemoryStream(body);
                     pending.Remove(nonce);
                     var groups = (Group[])new DataContractJsonSerializer(typeof(Group[])).ReadObject(data);
-                    if (groups == null || groups.Any(g => g?.urls == null)) continue;
+                    if (groups == null || (continuous && groups.Length == 0) || groups.Any(g => g?.urls == null)) continue;
                     foreach (var g in groups) g.Browser = browser;
                     results.AddRange(groups);
                     waiting.Remove(browser);
@@ -184,12 +191,12 @@ static class BrowserTabs
             foreach (var i in byBrowser)
             {
                 i.Urls = null;
-                i.WebNotice = heard?.Contains(i.Path) == true ? "未连接，请重新加载本目录的扩展" : "未连接，请在此浏览器安装或启用扩展";
+                i.WebNotice = heard?.Contains(i.Path) == true ? "未连接，请重新加载本目录的扩展" : "未连接，暂未收到扩展响应。请确认当前账号已启用扩展，再重新检测";
                 if (own.Length == 0)
                 {
                     var other = heard?.FirstOrDefault(id => Browsers.Supports(id) && !id.Equals(i.Path, StringComparison.OrdinalIgnoreCase));
                     if (other != null && !heard.Contains(i.Path))
-                        i.WebNotice = "未连接，检测到 " + Browsers.Name(other) + " 的扩展。请在 " + i.Label + " 单独安装";
+                        i.WebNotice = "未连接，检测到 " + Browsers.Name(other) + " 的扩展。请在 " + i.Label + " 当前账号下检查扩展是否启用";
                     continue;
                 }
                 i.WebNotice = "无法区分窗口，请切换到不同标题的标签页后重新检测";
@@ -198,6 +205,17 @@ static class BrowserTabs
                 {
                     var longest = found.Max(g => Title(g.title).Length);
                     found = found.Where(g => Title(g.title).Length == longest).ToArray();
+                }
+                // 跨桌面最大化时标题和矩形可能完全一致。仅当整批窗口连标签顺序和总数都相同，
+                // 且窗口数量双向吻合时，共用这份内容。不给不同网址的同标题窗口猜顺序。
+                if (found.Length > 1 && found[0].urls.Length > 0 &&
+                    found.All(g => g.total == found[0].total && g.urls.SequenceEqual(found[0].urls)) &&
+                    byBrowser.Count(x => MatchTitle(names[x], found[0])) == found.Length &&
+                    byBrowser.Where(x => MatchTitle(names[x], found[0])).All(x =>
+                        own.Where(g => MatchTitle(names[x], g)).SequenceEqual(found)))
+                {
+                    matches.Add(i, new Group { urls = found[0].urls, total = found[0].total });
+                    continue;
                 }
                 if (found.Length != 1 || byBrowser.Count(x => MatchTitle(names[x], found[0])) != 1)
                 {

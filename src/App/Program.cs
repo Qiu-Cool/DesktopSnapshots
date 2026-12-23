@@ -5,7 +5,7 @@ using System.Windows;
 using System.Threading;
 using System.Runtime.InteropServices;
 
-[assembly: System.Reflection.AssemblyVersion("0.12.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.25.0.0")]
 [assembly: System.Reflection.AssemblyProduct("桌面快照")]
 [assembly: System.Reflection.AssemblyTitle("桌面快照")]
 
@@ -28,6 +28,7 @@ static class Program
         {
             if (args.Length != 1 || !new[]
             {
+                "--360-check",
                 "--desktops",
                 "--probe",
                 "--preview-probe",
@@ -35,6 +36,7 @@ static class Program
                 "--auto-check",
                 "--multi-check",
                 "--office-check",
+                "--startup-check",
                 "--check",
                 "--p1",
                 "--fixture"
@@ -46,7 +48,9 @@ static class Program
             try
             {
                 string result;
-                if (args[0] == "--desktops")
+                if (args[0] == "--360-check")
+                    result = BrowserProfile.Enabled360() ? "360 极速 X 配置中存在本目录已启用扩展记录，未测在线连接。" : "未确认本目录已启用记录，无法据此判断是否安装。";
+                else if (args[0] == "--desktops")
                 {
                     var d = new Desktops();
                     var local = new Desktops(true);
@@ -58,7 +62,7 @@ static class Program
                 else if (args[0] == "--probe" || args[0] == "--preview-probe")
                 {
                     var d = new Desktops();
-                    var items = Native.Scan(d);
+                    var items = MainView.ScanWorkspace(null).items;
                     result = d.Mode + "，实际桌面 " + d.Ids.Length + "，当前序号 " + (Array.IndexOf(d.Ids, d.Active) + 1) + "，可见候选总数 " + items.Count + "\n" + string.Join("\n", items.GroupBy(i => i.Number).Select(g => "桌面 " + g.Key + "　" + string.Join("，", g.GroupBy(i => i.IsBrowser || i.IsWeChat ? i.Label : i.Type).Select(b => b.Key + " " + b.Count()))));
                     if (args[0] == "--probe")
                     {
@@ -72,6 +76,7 @@ static class Program
                     result += "\n微信进程存在 " + WeChat.Running() + "，托盘入口 " + WeChat.Owners().Length;
                     result += "，系统托盘按钮 " + WeChat.Owners().Count(h => WeChat.TrayButton(h));
                     result += "，隐藏主窗 " + WeChat.Mains().Count(i => !Native.Visible(i.H));
+                    result += "\n可确认福昕 PDF " + items.Count(i => i.Type == "PDF") + "，默认福昕关联 " + Foxit.DefaultHandler();
                     result += "\n可定位 Word " + items.Count(i => i.WordPage > 0) + "，Excel " + items.Count(i => i.SheetName != null);
                     result += "\n可定位幻灯片 " + items.Count(i => i.Type == "PPT" && i.SlideId > 0 && i.SlideNumber > 0);
                     if (args[0] == "--preview-probe")
@@ -112,9 +117,9 @@ static class Program
             var app = new Application();
             var home = AppDomain.CurrentDomain.BaseDirectory;
             var store = Store.OpenFolder(home, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopSnapshots"));
-            try { store.PairBrowser(home); }
+            try { BrowserExtension.Prepare(); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
-            { store.PairingFailed(); }
+            { store.PairingFailed(ex.Message); }
             var view = new MainView(store);
             view.PrepareStartup(updating);
             if (updating)

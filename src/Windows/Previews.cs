@@ -179,7 +179,7 @@ static class Previews
         return pic;
     }
 
-    public static void Fill(Snapshot s, bool full, Guid active, Action<bool> hideTool, bool visitAll = false)
+    public static void Fill(Snapshot s, bool full, Guid active, Action<bool> hideTool)
     {
         var bounds = SystemInformation.VirtualScreen;
         if (!full)
@@ -197,32 +197,20 @@ static class Previews
         try
         {
             if (d.Active != active) throw new Exception("当前桌面已切换，请重新保存");
-            using var visit = visitAll ? new DesktopVisit(() => d.Active, d.SwitchTo) : null;
-            void Shoot(Guid expected)
-            {
-                Thread.Sleep(220);
-                DwmFlush();
-                if (d.Active != expected) throw new Exception("当前桌面已切换，请重新保存");
-                using var g = Graphics.FromImage(screen);
+            Thread.Sleep(220);
+            DwmFlush();
+            if (d.Active != active) throw new Exception("当前桌面已切换，请重新保存");
+            using (var g = Graphics.FromImage(screen))
                 g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
-                if (d.Active != expected) throw new Exception("当前桌面已切换，请重新保存");
-            }
-            if (!visitAll) Shoot(active);
-            foreach (var group in s.Groups.OrderByDescending(g => g.Key == active))
+            if (d.Active != active) throw new Exception("当前桌面已切换，请重新保存");
+            foreach (var group in s.Groups.Where(g => g.Key == active))
             {
-                if (!visitAll && group.Key != active) continue;
-                if (visitAll)
-                {
-                    visit.Enter(group.Key);
-                    Shoot(group.Key);
-                }
                 s.Images.Add(new Preview { Desktop = group.Key, Full = true, Individual = true, Image = Encode(screen) });
                 foreach (var i in group.Where(i => i.Mode != "最小化"))
                     Single(i)?.Dispose();
             }
         }
         finally { hideTool(false); }
-        if (visitAll) return;
 
         var bars = Native.Order().Where(h => Native.Visible(h) &&
             (Native.Class(h) == "Shell_TrayWnd" || Native.Class(h) == "Shell_SecondaryTrayWnd"))

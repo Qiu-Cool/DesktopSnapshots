@@ -14,7 +14,6 @@ sealed class Desktops
     internal static bool Ordinary(Guid id) => id != Guid.Empty && id != PinnedApp && id != PinnedWindow;
     readonly Func<Guid> create;
     readonly Func<Guid> active;
-    readonly Action<Guid> change;
     readonly Action<IntPtr, Guid> move;
     public Guid[] Ids { get; }
     public Guid Active => active();
@@ -51,12 +50,11 @@ sealed class Desktops
     {
         public Guid[] Ids;
         public Func<Guid> Active, Create;
-        public Action<Guid> Switch;
         public Action<IntPtr, Guid> Move;
     }
 
     static Access Bind<T>(IArray a, int count, Func<T, Guid> id, Func<Guid> current,
-        Func<IntPtr, bool> allowed, Action<IntPtr, T> place, Action<T> select, Func<T> add)
+        Func<IntPtr, bool> allowed, Action<IntPtr, T> place, Func<T> add)
     {
         a.Count(out var n);
         if (n < 1 || n != count) throw new InvalidOperationException("桌面数量已变化");
@@ -78,7 +76,7 @@ sealed class Desktops
         }
         return new Access
         {
-            Ids = ids, Active = current, Create = () => id(add()), Switch = target => select(Target(target)),
+            Ids = ids, Active = current, Create = () => id(add()),
             Move = (v, target) =>
             {
                 if (!allowed(v)) throw new Exception("窗口不允许跨桌面移动");
@@ -107,42 +105,42 @@ sealed class Desktops
                 var m = Get<IManager10>(service);
                 m.List(out var a);
                 return Bind<IDesktop10>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
-                    m.CanMove, m.Move, m.Switch, m.Create);
+                    m.CanMove, m.Move, m.Create);
             }
             case Family.V21:
             {
                 var m = Get<IManager21>(service);
                 m.List(IntPtr.Zero, out var a);
                 return Bind<IDesktopEarly>(a, m.Count(IntPtr.Zero), x => x.Id(), () => m.Current(IntPtr.Zero).Id(),
-                    m.CanMove, m.Move, x => m.Switch(IntPtr.Zero, x), () => m.Create(IntPtr.Zero));
+                    m.CanMove, m.Move, () => m.Create(IntPtr.Zero));
             }
             case Family.V22:
             {
                 var m = Get<IManager22>(service);
                 m.List(IntPtr.Zero, out var a);
                 return Bind<IDesktopEarly>(a, m.Count(IntPtr.Zero), x => x.Id(), () => m.Current(IntPtr.Zero).Id(),
-                    m.CanMove, m.Move, x => m.Switch(IntPtr.Zero, x), () => m.Create(IntPtr.Zero));
+                    m.CanMove, m.Move, () => m.Create(IntPtr.Zero));
             }
             case Family.V23:
             {
                 var m = Get<IManager23>(service);
                 m.List(out var a);
                 return Bind<IDesktopModern>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
-                    m.CanMove, m.Move, m.Switch, m.Create);
+                    m.CanMove, m.Move, m.Create);
             }
             case Family.VModern:
             {
                 var m = Get<IManagerModern>(service);
                 m.List(out var a);
                 return Bind<IDesktopModern>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
-                    m.CanMove, m.Move, m.Switch, m.Create);
+                    m.CanMove, m.Move, m.Create);
             }
             case Family.V24:
             {
                 var m = Get<IManager24>(service);
                 m.List(out var a);
                 return Bind<IDesktopModern>(a, m.Count(), x => x.Id(), () => m.Current().Id(),
-                    m.CanMove, m.Move, m.Switch, m.Create);
+                    m.CanMove, m.Move, m.Create);
             }
             default: throw new NotSupportedException();
         }
@@ -169,7 +167,6 @@ sealed class Desktops
                     // 未确认方法表的构建只使用通用前缀，禁止猜测 Create 的位置。
                     if (family != Family.VModern || build == 22621 || build == 22631)
                         create = access.Create;
-                    change = access.Switch;
                     move = access.Move;
                     Mode = "多桌面 " + family;
                     return;
@@ -272,16 +269,6 @@ sealed class Desktops
         return current;
     }
 
-    public void SwitchTo(Guid target)
-    {
-        if (LocalOnly) throw new Exception("兼容模式无法切换桌面");
-        change(target);
-        for (int n = 0; n < 40 && Active != target; n++)
-            System.Threading.Thread.Sleep(50);
-        if (Active != target) throw new Exception("未能切到目标桌面");
-        System.Threading.Thread.Sleep(350);
-    }
-
     public Guid Of(IntPtr h) => pub.DesktopOf(h);
     public void Place(IntPtr h, Guid target)
     {
@@ -293,46 +280,5 @@ sealed class Desktops
         try { move(v, target); }
         finally { Marshal.Release(v); }
         if (Of(h) != target) throw new Exception("桌面归属校验失败");
-    }
-}
-
-// 仅由用户明确选择的逐桌面模式启用。用户自行切走后不再接管。
-sealed class DesktopVisit : IDisposable
-{
-    readonly Func<Guid> active;
-    readonly Action<Guid> move;
-    readonly Guid origin;
-    Guid expected;
-    bool interrupted;
-
-    public DesktopVisit(Func<Guid> active, Action<Guid> move)
-    {
-        this.active = active;
-        this.move = move;
-        expected = origin = active();
-    }
-
-    public void Check()
-    {
-        if (interrupted || active() != expected)
-        {
-            interrupted = true;
-            throw new Exception("桌面已切换，已停止自动切换");
-        }
-    }
-
-    public void Enter(Guid target)
-    {
-        Check();
-        if (expected == target) return;
-        expected = target;
-        move(target);
-        Check();
-    }
-
-    public void Dispose()
-    {
-        if (!interrupted && expected != origin && active() == expected)
-            move(origin);
     }
 }

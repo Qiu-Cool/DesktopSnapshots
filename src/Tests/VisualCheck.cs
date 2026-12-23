@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Drawing;
 using System.Linq;
+using System.Windows.Controls;
+using VisualTreeHelper = System.Windows.Media.VisualTreeHelper;
 using System.Windows.Media.Imaging;
 
 static class VisualCheck
@@ -60,9 +62,31 @@ static class VisualCheck
         return b;
     }
 
-    public static void Run(string root)
+    static void CheckTags(System.Windows.DependencyObject root)
     {
-        var store = new Store(Path.Combine(root, "界面" + Guid.NewGuid().ToString("N")));
+        var found = new System.Collections.Generic.List<string>();
+        void Visit(System.Windows.DependencyObject node)
+        {
+            if (node is Border b && b.Background?.ToString() == "#FFEFF1F2" && b.Child is TextBlock t)
+            {
+                if (t.Foreground.ToString() != "#FF096B61" || t.FontSize != 12 ||
+                    b.ToolTip as string != t.Text || b.ActualWidth <= 12 ||
+                    !(VisualTreeHelper.GetParent(b) is WrapPanel row) || !(row.Children[0] is TextBlock))
+                    throw new Exception("窗口标签样式或位置不一致");
+                found.Add(t.Text);
+            }
+            for (int n = 0; n < VisualTreeHelper.GetChildrenCount(node); n++)
+                Visit(VisualTreeHelper.GetChild(node, n));
+        }
+        Visit(root);
+        foreach (var tag in new[] { "第 23 页", "第 12 页", "各地区渠道季度汇总与年度销售明细",
+            "进度统计 11.28 (2)", "仅窗口无网址", "无法存快照", "最小化", "无单窗图" })
+            if (!found.Contains(tag)) throw new Exception("缺少窗口标签 " + tag);
+    }
+
+    public static void Run(string root, string dir)
+    {
+        var store = new Store(Path.Combine(dir, "界面"));
         var s = new Snapshot
         {
             Name = "季度汇报 · 演示"
@@ -102,24 +126,22 @@ static class VisualCheck
             if (item.Type == "PPT") item.SlideNumber = 23;
             if (item.Type == "Word") item.WordPage = 12;
             if (item.Type == "Excel") item.SheetName = "各地区渠道季度汇总与年度销售明细";
-            frame.Save(Path.Combine(root, "示例-" + item.Z + ".png"), System.Drawing.Imaging.ImageFormat.Png);
         }
 
-        foreach (var entry in new[]
+        Add(1, "Excel", "进度统计.xlsx", new Rectangle(0, 0, 800, 500));
+        s.Items.Last().SheetName = "进度统计 11.28 (2)";
+        Add(2, "应用", "chrome", new Rectangle(0, 0, 800, 500));
+        Add(2, "应用", "WeChatAppEx", new Rectangle(0, 0, 800, 500));
+        foreach (var item in s.Items.Skip(5))
         {
-            (5, "Word", "客户反馈.docx"),
-            (6, "Excel", "历史明细.xlsx"),
-            (7, "Word", "选题笔记.docx")
+            using var frame = Fixture(item);
+            Previews.Remember(item, frame);
         }
-
-        )
-        {
-            using var frame = Fixture(new Item { Type = entry.Item2, Path = entry.Item3, Rect = new Rectangle(0, 0, 900, 750) });
-            frame.Save(Path.Combine(root, "示例-" + entry.Item1 + ".png"), System.Drawing.Imaging.ImageFormat.Png);
-        }
-
+        Add(1, "PDF", "用户研究.pdf", new Rectangle(0, 0, 800, 500));
+        s.Items.Last().Mode = "最小化";
+        Add(3, "文件夹", @"D:\参考资料", new Rectangle(0, 0, 800, 500));
         store.Save(s);
-        store.Configure(s.Id, false);
+        store.Configure(s.Id);
         var view = new MainView(store);
         var rootView = view.Surface;
         foreach (int width in new[]
@@ -134,6 +156,7 @@ static class VisualCheck
             rootView.Measure(size);
             rootView.Arrange(new System.Windows.Rect(size));
             rootView.UpdateLayout();
+            CheckTags(rootView);
             var selector = view.StartupSelector;
             if (selector.ActualHeight < 30 || selector.Text != s.Name)
                 throw new Exception("启动快照选择框未完整显示");

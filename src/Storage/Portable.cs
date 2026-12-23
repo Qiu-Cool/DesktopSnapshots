@@ -17,13 +17,13 @@ sealed class Portable
         return bytes;
     }
 
-    public static void Write(string path, byte[] data, string backup = null)
+    public static void Write(string path, byte[] data, string backup = null, string staging = null, bool createOnly = false)
     {
-        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var temp = Path.Combine(staging ?? Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
             File.WriteAllBytes(temp, data);
-            if (File.Exists(path)) File.Replace(temp, path, backup);
+            if (!createOnly && File.Exists(path)) File.Replace(temp, path, backup);
             else File.Move(temp, path);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
@@ -102,14 +102,15 @@ sealed class Portable
 sealed class Preferences
 {
     [DataMember] public Guid Startup;
-    [DataMember] public bool Visit;
+    // 仅用于校验旧设置的授权，新设置不写入。
+    [DataMember(EmitDefaultValue = false)] public bool Visit;
     [DataMember] public string Approval;
 }
 
 sealed partial class Store
 {
     readonly Portable portable;
-    string SettingsFile => Path.Combine(root, "settings.json");
+    string SettingsFile => Path.Combine(local, "settings.json");
     public string Notice { get; private set; }
     public Preferences Settings { get; private set; } = new();
 
@@ -136,61 +137,48 @@ sealed partial class Store
             var p = ReadSettings();
             if (!Portable.Trusted(p, StartupContext(p.Startup)))
             {
-                Notice = "账户或设置有变化，已暂停启动恢复和自动切换桌面。请核对快照后重新勾选。";
+                Notice = "账户或设置有变化，已暂停启动恢复。请核对快照后重新选择。";
                 return;
             }
+            if (p.Startup == Guid.Empty) { Configure(Guid.Empty); return; }
+            p.Visit = false;
             Settings = p;
         }
-        catch { Notice = "设置读取失败，已关闭启动恢复和自动切换桌面。"; }
+        catch { Notice = "设置读取失败，已关闭启动恢复。"; }
     }
 
-    public void Configure(Guid startup, bool visit)
+    public void Configure(Guid startup)
     {
-        var p = new Preferences { Startup = startup, Visit = visit, Approval = Portable.Approve(startup, visit, StartupContext(startup)) };
+        if (startup == Guid.Empty)
+        {
+            File.Delete(SettingsFile);
+            Settings = new Preferences();
+            return;
+        }
+        var p = new Preferences { Startup = startup, Approval = Portable.Approve(startup, false, StartupContext(startup)) };
         using var stream = new MemoryStream();
         new DataContractJsonSerializer(typeof(Preferences)).WriteObject(stream, p);
         Portable.Write(SettingsFile, stream.ToArray());
         Settings = p;
     }
 
-    public void PairingFailed() => Notice = (Notice + " 浏览器扩展配对失败，请检查目录写入权限。").Trim();
-    public const string Folder = "快照存放处";
-
-    // 只迁移随机配对值，不从快照目录加载可执行脚本。
-    public void PairBrowser(string home)
+    public string TakeNotice()
     {
-        var folder = Path.Combine(home, Browsers.Extension);
-        if (!Directory.Exists(folder)) return;
-        string pair = Path.Combine(folder, "pair.js");
-        string saved = Path.Combine(root, "浏览器配对.dat");
-        string legacy = Path.Combine(home, "360网址采集", "pair.js");
-        byte[] ReadPair(string path)
-        {
-            if (!File.Exists(path)) return null;
-            var parts = File.ReadAllText(path).Split('\'');
-            if (parts.Length != 3) return null;
-            try { var value = Convert.FromBase64String(parts[1]); return value.Length == 32 ? value : null; }
-            catch (FormatException) { return null; }
-        }
-        byte[] key = null;
-        if (File.Exists(saved))
-            try { key = portable.Open(File.ReadAllBytes(saved)); }
-            catch (InvalidDataException) { /* 配对损坏不阻断快照读取。 */ }
-        if (key?.Length != 32)
-        {
-            key = ReadPair(legacy) ?? ReadPair(pair) ?? Portable.Random(32);
-            if (!File.Exists(saved)) Portable.Write(saved, Portable.Pack(key));
-        }
-        string script = "const pairKey = '" + Convert.ToBase64String(key) + "';";
-        if (!File.Exists(pair) || File.ReadAllText(pair) != script)
-            Portable.Write(pair, System.Text.Encoding.UTF8.GetBytes(script));
+        var message = Notice;
+        Notice = null;
+        return message;
     }
+
+    public void PairingFailed(string reason) => Notice = (Notice + "\n" + reason).Trim();
+    public const string Folder = "快照存放处";
 
     public static Store OpenFolder(string home, string legacy)
     {
         string root = Path.Combine(home, Folder);
         string old = Path.Combine(home, "Data");
-        if (Directory.Exists(old) && Directory.EnumerateFileSystemEntries(old).Any() &&
+        // 已初始化的库即使删空也不再导入旧快照。
+        bool first = !Directory.Exists(Path.Combine(home, Local));
+        if (first && Directory.Exists(old) && Directory.EnumerateFileSystemEntries(old).Any() &&
             (!Directory.Exists(root) || !Directory.EnumerateFileSystemEntries(root).Any()))
         {
             // 在同一卷的临时目录核对副本。导入中断时不把半份数据当成已完成的升级。
@@ -209,14 +197,14 @@ sealed partial class Store
                 {
                     if (Directory.Exists(root)) Directory.Delete(root, false);
                     Directory.Move(stage, root);
-                    return new Store(root);
+                    return new Store(home);
                 }
             }
             finally { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
         }
         bool fresh = !Directory.Exists(root) || !Directory.EnumerateFileSystemEntries(root).Any();
-        var store = new Store(root);
-        if (!fresh || !Directory.Exists(legacy)) return store;
+        var store = new Store(home);
+        if (!first || !fresh || !Directory.Exists(legacy)) return store;
         int count = 0, errors = 0;
         foreach (var path in Directory.GetFiles(legacy, "*.snap*"))
         {
@@ -226,10 +214,10 @@ sealed partial class Store
             try
             {
                 var bytes = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
-                Decode(bytes, id);
-                var dest = store.FileOf(id) + (backup ? ".bak" : "");
-                if (!File.Exists(dest)) Portable.Write(dest, Portable.Pack(bytes));
-                if (!backup) count++;
+                var record = Decode(bytes, id);
+                var dest = backup ? store.BackupOf(id) : store.NamedFile(record.Name);
+                if (!File.Exists(dest)) Portable.Write(dest, Portable.Pack(bytes), staging: store.local, createOnly: true);
+                if (!backup) { store.paths[id] = dest; count++; }
             }
             catch (Exception) { errors++; }
         }

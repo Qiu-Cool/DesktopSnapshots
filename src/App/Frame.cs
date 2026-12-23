@@ -9,19 +9,27 @@ using System.Windows.Media.Imaging;
 
 sealed partial class MainView
 {
+    internal const string FeedbackUrl = "https://github.com/Qiu-Cool/DesktopSnapshots/issues/new";
+
     static void Frame(Window window, UIElement content, string name)
     {
-        window.WindowStyle = WindowStyle.None;
+        // 保留系统非客户区样式，由桌面窗口管理器绘制窗外阴影。标题和按钮仍由应用绘制。
+        window.WindowStyle = WindowStyle.SingleBorderWindow;
         WindowChrome.SetWindowChrome(window, new WindowChrome
         {
             CaptionHeight = 47, ResizeBorderThickness = new Thickness(5),
-            GlassFrameThickness = new Thickness(0), CornerRadius = new CornerRadius(0),
+            GlassFrameThickness = new Thickness(1), CornerRadius = new CornerRadius(0),
             UseAeroCaptionButtons = false
         });
         using var icon = System.Drawing.Icon.ExtractAssociatedIcon(typeof(MainView).Assembly.Location);
         window.Icon = Imaging.CreateBitmapSourceFromHIcon(icon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
         var surface = new DockPanel { Background = Brushes.White };
-        window.Content = surface;
+        var frame = new Border
+        {
+            Child = surface, BorderBrush = Ink("#B9BEC0"), BorderThickness = new Thickness(1),
+            SnapsToDevicePixels = true, UseLayoutRounding = true
+        };
+        window.Content = frame;
         var brand = new DockPanel { Margin = new Thickness(17, 0, 0, 0) };
         Dock(brand, new Image { Source = window.Icon, Width = 30, Height = 30,
              Margin = new Thickness(0, 0, 10, 0) }, System.Windows.Controls.Dock.Left);
@@ -59,7 +67,26 @@ sealed partial class MainView
         var maximize = Key("\uE922", "最大化", () => window.WindowState =
             window.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized);
         var close = Key("\uE8BB", "关闭", window.Close, true);
-        var head = Box(Bar(brand, minimize, maximize, close), "#FFFFFF", 0, 0);
+        FrameworkElement caption = brand;
+        if (window is MainView main)
+        {
+            // 只有图标和名称接收点击，标题栏其余区域仍可拖动。
+            var link = Key("", "到GitHub上反馈问题", () =>
+            {
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(FeedbackUrl) { UseShellExecute = true }); }
+                catch { main.Warn(main, "无法打开浏览器", "请在浏览器中打开 " + FeedbackUrl); }
+            });
+            link.FontFamily = window.FontFamily;
+            link.Width = double.NaN;
+            link.HorizontalAlignment = HorizontalAlignment.Left;
+            link.VerticalAlignment = VerticalAlignment.Center;
+            link.Cursor = System.Windows.Input.Cursors.Hand;
+            link.Margin = new Thickness(11, 0, 0, 0);
+            brand.Margin = new Thickness(6, 0, 6, 0);
+            link.Content = brand;
+            caption = link;
+        }
+        var head = Box(Bar(caption, minimize, maximize, close), "#FFFFFF", 0, 0);
         head.Height = 54;
         head.Padding = new Thickness(0, 0, 6, 0);
         head.BorderThickness = new Thickness(0, 0, 0, 1);
@@ -72,7 +99,8 @@ sealed partial class MainView
             maximize.Content = large ? "\uE923" : "\uE922";
             maximize.ToolTip = large ? "还原" : "最大化";
             AutomationProperties.SetName(maximize, (string)maximize.ToolTip);
-            surface.Margin = large ? SystemParameters.WindowResizeBorderThickness : new Thickness(0);
+            frame.BorderThickness = new Thickness(large ? 0 : 1);
+            frame.Margin = large ? SystemParameters.WindowResizeBorderThickness : new Thickness(0);
         };
     }
 }

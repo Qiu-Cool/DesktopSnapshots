@@ -6,7 +6,7 @@ $root=Split-Path $PSScriptRoot
 $target=Join-Path $root 'dist'
 [void][IO.Directory]::CreateDirectory($target)
 $refs=[Microsoft.CodeAnalysis.MetadataReference[]]@(
- foreach($name in 'mscorlib','Accessibility','System','System.Core','System.Xml','System.IO.Compression','System.Drawing','System.Windows.Forms','Microsoft.CSharp','System.Runtime.Serialization','System.Security','WPF\PresentationCore','WPF\PresentationFramework','WPF\WindowsBase','System.Xaml'){
+ foreach($name in 'mscorlib','Accessibility','System','System.Core','System.Xml','System.Drawing','System.Windows.Forms','Microsoft.CSharp','System.Runtime.Serialization','System.Security','WPF\PresentationCore','WPF\PresentationFramework','WPF\WindowsBase','System.Xaml'){
   [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile((Join-Path $framework "$name.dll"))
  }
 )
@@ -18,10 +18,18 @@ $trees=[Microsoft.CodeAnalysis.SyntaxTree[]]@(
 $options=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::WindowsApplication).WithPlatform([Microsoft.CodeAnalysis.Platform]::X64)
 $compiler=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('DesktopSnapshots',$trees,$refs,$options)
 $buffer=[IO.MemoryStream]::new()
-$icon=[IO.File]::OpenRead((Join-Path $root 'assets/方案02/02C-叠存一帧.ico'))
+$icon=[IO.File]::OpenRead((Join-Path $root 'assets/桌面快照.ico'))
 try {
  $resources=$compiler.CreateDefaultWin32Resources($true,$false,$null,$icon)
- $report=$compiler.Emit($buffer,$null,$null,$resources)
+ # 同一份源码同时进入发行目录和可执行文件，丢失时可离线修复。
+ $embedded=[Microsoft.CodeAnalysis.ResourceDescription[]]@(
+  foreach($name in 'manifest.json','tabs.js'){
+   $source=Join-Path $root "src\Browser\$name"
+   $open=[Func[IO.Stream]]({ [IO.File]::OpenRead($source) }.GetNewClosure())
+   [Microsoft.CodeAnalysis.ResourceDescription]::new($name,$open,$false)
+  }
+ )
+ $report=$compiler.Emit($buffer,$null,$null,$resources,$embedded)
 } finally { $icon.Dispose() }
 $report.Diagnostics | Where-Object {$_.Severity -in 'Error','Warning'} | ForEach-Object {$_.ToString()}
 if(!$report.Success){throw '编译失败'}
@@ -30,8 +38,9 @@ $extension=Join-Path $target '浏览器网址采集拓展程序'
 foreach($name in 'manifest.json','tabs.js'){
  Copy-Item -LiteralPath (Join-Path $root "src\Browser\$name") -Destination $extension -Force
 }
+# 全新开发目录可直接运行扩展测试。已有配对交给客户端按原值修复。
 $pair=Join-Path $extension 'pair.js'
-if(!(Test-Path -LiteralPath $pair)){
+if(!(Test-Path -LiteralPath $pair) -and !(Test-Path -LiteralPath (Join-Path $target '本机数据\浏览器配对.dat')) -and !(Test-Path -LiteralPath (Join-Path $target '快照存放处\浏览器配对.dat'))){
  $key=[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
  [IO.File]::WriteAllText($pair,"const pairKey = '$key';")
 }

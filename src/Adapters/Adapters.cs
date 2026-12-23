@@ -53,12 +53,13 @@ static class Adapters
                 ".pptx",
                 ".pptm"
             }.Contains(ext),
+            "PDF" => ext == ".pdf" && path.IndexOf(':', 2) < 0 && path.IndexOfAny(Path.GetInvalidPathChars()) < 0,
             "文件夹" => true,
             _ => false
         };
     }
 
-    static void RememberWindow(Item i, Process proc)
+    internal static void RememberWindow(Item i, Process proc)
     {
         // 同一次运行的匹配提示，不用作启动参数或跨进程操作的句柄。
         try
@@ -100,11 +101,6 @@ static class Adapters
                 i.Path = kind + (kind == "文件夹" ? "（无法确定当前目录）" :
                     "（未取得本地路径，请先保存文件并退出编辑或对话框）");
             }
-            else if (i.IsFolder)
-            {
-                using var proc = Process.GetProcessById(i.Pid);
-                RememberWindow(i, proc);
-            }
 
             return true;
         }
@@ -128,11 +124,17 @@ static class Adapters
             {
                 i.Type = "Codex";
                 i.Path = "Codex";
-                RememberWindow(i, proc);
                 return true;
             }
         }
 
+        if (exe.Equals(Foxit.App, StringComparison.OrdinalIgnoreCase) && cls == "classFoxitPhantom" &&
+            Foxit.Current(i) is string pdf)
+        {
+            i.Type = "PDF";
+            i.Path = pdf;
+            return true;
+        }
         i.Type = "应用";
         i.Path = exe;
         if (i.IsWeChat)
@@ -198,21 +200,6 @@ static class Adapters
         return args;
     }
 
-    public static string StartArguments(Item i, string extensionFolder = null)
-    {
-        var args = Arguments(i);
-        if (!i.IsBrowser)
-            return args;
-        string folder = extensionFolder ?? Browsers.Folder;
-        if (folder.Contains(",") || !File.Exists(Path.Combine(folder, "manifest.json")) || !File.Exists(Path.Combine(folder, "pair.js")))
-            return args;
-        // 仅随本次浏览器进程加载，不更改扩展设置和用户的启动入口。
-        var full = "--load-extension=\"" + folder + "\" " + args;
-        if (full.Length > 32000)
-            throw new Exception("网址总长度超限，请分窗口保存");
-        return full;
-    }
-
     // 普通程序立即发出启动请求。微信托盘的分步等待交给恢复调度器。
     public static IEnumerable<bool> Launch(Item i, System.Threading.CancellationToken stop = default)
     {
@@ -221,7 +208,8 @@ static class Adapters
             stop.ThrowIfCancellationRequested();
             if (!File.Exists(exe))
                 throw new Exception("找不到" + i.Label + "安装文件，请先手动打开");
-            Process.Start(new ProcessStartInfo(exe, StartArguments(i)) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) });
+            if (i.IsBrowser) BrowserExtension.Prepare();
+            Process.Start(new ProcessStartInfo(exe, Arguments(i)) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) });
         }
 
         if (i.IsWeChat)
@@ -239,7 +227,7 @@ static class Adapters
         }
 
         if (!Allowed(i.Type, i.Path))
-            throw new Exception("此目标仅支持复用");
+            throw new Exception("请先手动打开对应窗口，再重试");
         if (i.Type == "文件夹")
         {
             if (!Directory.Exists(i.Path))
@@ -258,6 +246,8 @@ static class Adapters
             return Array.Empty<bool>();
         }
 
+        if (i.Type == "PDF" && !Foxit.DefaultHandler())
+            throw new Exception("请用福昕打开对应 PDF 后重试");
         if (!File.Exists(i.Path))
             throw new Exception("文件不存在或暂不可用");
         stop.ThrowIfCancellationRequested();

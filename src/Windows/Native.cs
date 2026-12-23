@@ -99,7 +99,7 @@ static class Native
     [DllImport("user32")]
     public static extern IntPtr GetForegroundWindow();
     [DllImport("dwmapi")]
-    static extern int DwmGetWindowAttribute(IntPtr h, int key, out int value, int size);
+    internal static extern int DwmGetWindowAttribute(IntPtr h, int key, out int value, int size);
     public static string Class(IntPtr h)
     {
         var s = new StringBuilder(256);
@@ -187,8 +187,10 @@ static class Native
                     continue;
                 using var process = Process.GetProcessById(pid);
                 string exe = process.ProcessName;
-                if (Adapters.Resolve(item, exe, Class(h), readPosition))
-                    list.Add(item);
+                if (!Adapters.Resolve(item, exe, Class(h), readPosition)) continue;
+                if (Plan.Selectable(item) && !item.IsWeChat)
+                    Adapters.RememberWindow(item, process);
+                list.Add(item);
             }
             catch (Exception)
             {
@@ -200,6 +202,18 @@ static class Native
     }
 
     public static bool Near(Rectangle a, Rectangle b) => Math.Abs(a.Left - b.Left) <= 8 && Math.Abs(a.Top - b.Top) <= 8 && Math.Abs(a.Bottom - b.Bottom) <= 8 && Math.Abs(a.Right - b.Right) <= 8;
+    internal static Rectangle Target(Item saved, Rectangle area, IEnumerable<Rectangle> workAreas)
+    {
+        var r = Plan.Fit(saved.Normal, saved.WorkArea, area);
+        // 同一布局允许窗口横跨显示器。仅当标题栏完全不可见时，就近修正越界方向。
+        var title = new Rectangle(r.X, r.Y, r.Width, 24);
+        if (workAreas.Any(w => w.IntersectsWith(title))) return r;
+        if (r.Right <= area.Left || r.Left >= area.Right)
+            r.X = Math.Max(area.Left, Math.Min(r.X, area.Right - r.Width));
+        r.Y = Math.Max(area.Top, Math.Min(r.Y, area.Bottom - Math.Min(24, r.Height)));
+        return r;
+    }
+
     public static void Apply(Item live, Item saved)
     {
         if (!Valid(live))
@@ -207,16 +221,11 @@ static class Native
         if (live.IsWeChat && (!Visible(live.H) || !WeChatMain(live.H)))
             throw new Exception("微信主窗口已收起，已取消调整");
         var p = State(live.H);
-        var display = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == saved.Display);
-        var r = Plan.Fit(saved.Normal, saved.WorkArea, (display ?? Screen.PrimaryScreen).WorkingArea);
+        var screens = Screen.AllScreens;
+        var display = screens.FirstOrDefault(s => s.WorkingArea == saved.WorkArea)
+            ?? screens.FirstOrDefault(s => s.DeviceName == saved.Display) ?? Screen.PrimaryScreen;
+        var r = Target(saved, display.WorkingArea, screens.Select(s => s.WorkingArea));
         live.Expected = r;
-        bool fallback = !Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(new Rectangle(r.X, r.Y, r.Width, 24)));
-        if (fallback)
-        {
-            var w = Screen.PrimaryScreen.WorkingArea;
-            r = new Rectangle(w.X, w.Y, Math.Min(w.Width, r.Width), Math.Min(w.Height, r.Height));
-        }
-
         var delta = Offset(Screen.FromRectangle(r));
         p.normal = new Box
         {
@@ -231,8 +240,6 @@ static class Native
             throw new Exception("窗口拒绝调整");
         if (saved.Mode == "普通" && !SetWindowPos(live.H, IntPtr.Zero, r.X, r.Y, r.Width, r.Height, 0x214))
             throw new Exception("尺寸调整失败");
-        if (fallback || (display == null && saved.Display != null))
-            throw new Exception("原屏幕不可用，已移到主屏");
     }
 
     public static void Stack(IntPtr behind, IntPtr front)

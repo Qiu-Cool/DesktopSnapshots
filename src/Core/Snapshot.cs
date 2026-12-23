@@ -20,6 +20,14 @@ class Item
     public string Display;
     [DataMember(EmitDefaultValue = false)]
     public string[] Urls;
+    [DataMember(EmitDefaultValue = false)]
+    public string[] Files;
+    [DataMember(EmitDefaultValue = false)]
+    public string ActiveFile;
+    [DataMember(EmitDefaultValue = false)]
+    public int SkippedFiles;
+    public bool IsDesign => Type == "应用" && DesignFiles.ProgId(Path) != null;
+    public bool HasFiles => IsDesign && Files?.Length > 0;
     public bool IsBrowser => Type == "应用" && Browsers.Supports(Path);
     public bool IsWeChat => Type == "应用" && (string.Equals(Path, "Weixin", StringComparison.OrdinalIgnoreCase) || string.Equals(Path, "WeChat", StringComparison.OrdinalIgnoreCase));
     public bool HasUrls => IsBrowser && Urls?.Length > 0;
@@ -38,19 +46,23 @@ class Item
     public string Thumbnail, WindowToken;
     public bool IsYoudao => Type == "应用" && Path == "有道云笔记";
     public bool IsFolder => Type == "文件夹";
+    public bool IsOffice => Type == "PPT" || Type == "Excel" || Type == "Word";
     public bool IsCockpit => Type == "应用" && string.Equals(Path, "cockpit-tools", StringComparison.OrdinalIgnoreCase);
     public string WebNotice;
-    public string Hint => IsBrowser ? (WebNotice ?? (HasUrls ? Urls.Length + " 个网址" : "仅窗口，未保存网址")) : IsWeChat ? "仅恢复主窗口" : CanOpen ? "" : "仅复用";
-    public string Caption => Label + (Hint.Length > 0 ? "   · " + Hint : "");
+    public bool UnsupportedChild => Type == "应用" && string.Equals(Path, "WeChatAppEx", StringComparison.OrdinalIgnoreCase);
+    public string BrowserSummary => HasUrls ? Urls.Length + " 个网址" : "仅窗口无网址";
+    public string Hint => IsDesign ? (HasFiles ? Files.Length + " 个文件" : "仅窗口，需手动打开") +
+        (SkippedFiles > 0 ? "，跳过 " + SkippedFiles + " 个" : "") : IsBrowser ? (WebNotice == "正在读取网址…" || HasUrls ? WebNotice ?? BrowserSummary : BrowserSummary) : IsWeChat ? "仅恢复主窗口" : UnsupportedChild ? "无法存快照" : CanOpen ? "" : "需手动打开";
     public IntPtr H;
     public int Pid;
     public Rectangle? Expected;
     public string Key => Type + "|" + Path;
-    public string Label => IsBrowser ? Browsers.Name(Path) : IsWeChat ? "微信" : System.IO.Path.GetFileName(Path.TrimEnd('\\'))is string s && s.Length > 0 ? s : Path;
+    public string Label => IsDesign ? DesignFiles.Name(Path) : IsBrowser ? Browsers.Name(Path) : IsWeChat ? "微信" : System.IO.Path.GetFileName(Path.TrimEnd('\\'))is string s && s.Length > 0 ? s : Path;
 
+    public bool FoxitLayout => Type == "应用" && string.Equals(Path, Foxit.App, StringComparison.OrdinalIgnoreCase);
     public bool Same(Item b) => (IsWeChat && b.IsWeChat) || string.Equals(Key, b.Key, StringComparison.OrdinalIgnoreCase);
-    public bool CanOpen => IsYoudao || IsCockpit || IsWeChat || IsBrowser || IsFolder || Type == "Word" || Type == "Excel" || Type == "PPT" || Type == "Codex";
-    public string Detail => "桌面 " + Number + "    " + Type + "    " + Path + (CanOpen ? "" : "    · 仅复用");
+    public bool CanOpen => HasFiles || Type == "PDF" || IsYoudao || IsCockpit || IsWeChat || IsBrowser || IsFolder || Type == "Word" || Type == "Excel" || Type == "PPT" || Type == "Codex";
+    public string Detail => "桌面 " + Number + "    " + Type + "    " + Path + (Hint.Length == 0 ? "" : " · " + Hint);
 }
 
 [DataContract]
@@ -83,6 +95,9 @@ class Snapshot
     public int Version = 1, Revision;
     [DataMember(EmitDefaultValue = false)]
     public int DesktopCount;
+    // 仅右键移除记录对应备份的版本。改名保留，覆盖和还原清空。
+    [DataMember(EmitDefaultValue = false)]
+    public int RemovalRevision;
     [DataMember]
     public string Name;
     [DataMember]
@@ -94,13 +109,34 @@ class Snapshot
     public IEnumerable<IGrouping<Guid, Item>> Groups => Items.GroupBy(i => i.Desktop).OrderBy(g => g.First().Number);
     public string Info => Groups.Count() + " 个桌面 · " + Items.Count + " 个窗口";
 
+    public Snapshot Without(Item target)
+    {
+        var next = (Snapshot)MemberwiseClone();
+        next.Items = Items.ToList();
+        if (Items.Count <= 1 || !next.Items.Remove(target))
+            throw new Exception("快照至少保留一个窗口，请检查所选条目。");
+        if (!next.Items.Any(i => i.Desktop == target.Desktop))
+            next.Images = Images.Where(p => p.Desktop != target.Desktop).ToList();
+        next.RemovalRevision = Revision;
+        return next;
+    }
+
+    public Snapshot RestoreItems(Snapshot previous)
+    {
+        var next = (Snapshot)MemberwiseClone();
+        next.Items = previous.Items;
+        next.Images = previous.Images;
+        next.RemovalRevision = 0;
+        return next;
+    }
+
     public string Error;
     public void Validate()
     {
         if (Version != 1 || Id == Guid.Empty || string.IsNullOrWhiteSpace(Name) || Items == null || Items.Count < 1 || Items.Count > 512)
             throw new Exception("快照损坏或版本不支持");
         foreach (var i in Items)
-            if (i.Desktop == Guid.Empty || i.Number < 1 || string.IsNullOrEmpty(i.Path) || i.Normal.Width <= 0 || i.Normal.Height <= 0 ||
+            if (!DesignFiles.Valid(i) || i.Desktop == Guid.Empty || i.Number < 1 || string.IsNullOrEmpty(i.Path) || i.Normal.Width <= 0 || i.Normal.Height <= 0 ||
                 (i.Urls != null && (!i.IsBrowser || i.Urls.Any(u => !Plan.SafeUrl(u)))))
                 throw new Exception("无效窗口数据");
         Images ??= new();
@@ -128,6 +164,8 @@ static class Plan
     // 标签移动不影响复用。重复网址仍按次数比较，路径和查询串区分大小写。
     public static bool SameResource(Item saved, Item live)
     {
+        // 旧版福昕记录只有程序标识，允许继续按窗口恢复。文件记录始终要求路径一致。
+        if (saved.FoxitLayout && live.Type == "PDF") return true;
         if (!saved.Same(live))
             return false;
         if (!saved.HasUrls)
@@ -138,10 +176,40 @@ static class Plan
             .SequenceEqual(live.Urls.OrderBy(u => u, StringComparer.Ordinal));
     }
 
-    public static bool Selectable(Item item) => item.Type != "未识别";
+    public static bool Selectable(Item item) => item.Type != "未识别" && !item.UnsupportedChild;
 
     public static bool Duplicate(Item item, IEnumerable<Item> saved) =>
         saved.Count(x => x.HasUrls == item.HasUrls && SameResource(item, x)) > 1;
+
+    // 先按完整路径或网址组限定候选。每一步同时为其他桌面保留窗口，避免先处理的条目抢走原窗。
+    public static Item Instance(Item item, IEnumerable<Item> pending, IEnumerable<Item> available, bool multipleLayouts = false)
+    {
+        var needs = pending.Where(x => x.HasUrls == item.HasUrls && SameResource(item, x)).ToList();
+        var windows = available.Where(x => SameResource(item, x)).ToList();
+        if (!needs.Contains(item)) throw new Exception("该条目已处理");
+        if (windows.Count == 0) return null;
+        bool multiple = multipleLayouts || needs.Count > 1 || windows.Count > 1;
+        Item Reserve(Func<Item, Item, bool> matches)
+        {
+            foreach (var need in needs.ToArray())
+            {
+                var choices = windows.Where(w => matches(need, w)).Take(2).ToArray();
+                if (choices.Length != 1 || needs.Count(n => matches(n, choices[0])) != 1) continue;
+                if (need == item) return choices[0];
+                windows.Remove(choices[0]);
+                needs.Remove(need);
+            }
+            return null;
+        }
+        var original = Reserve((n, w) => !string.IsNullOrEmpty(n.WindowToken) && n.WindowToken == w.WindowToken);
+        if (original != null) return original;
+        var local = Reserve((n, w) => n.Desktop == w.Desktop);
+        if (local != null) return local;
+        if (windows.Count == 0) return null;
+        if (windows.Count == 1 && needs.Count == 1 && (!multiple || item.HasUrls || item.Type != "应用"))
+            return windows[0];
+        throw new Exception("同一程序有多个窗口，无法确定归属，请将对应窗口放回原桌面后重试");
+    }
 
     // 新快照优先锁定仍然存活的原窗。旧记录只描述布局，按桌面、状态、矩形分配。
     public static Dictionary<Item, Item> CodexWindows(IEnumerable<Item> saved, IEnumerable<Item> live)
@@ -195,8 +263,9 @@ static class Plan
         return result;
     }
 
-    // 混合快照中先核对已分配的网址窗，再考虑唯一一个没有可保存网址的窗口。
-    public static Item MatchLayout(Item layout, Item[] pages, Dictionary<Item, Item> assigned, List<Item> live)
+    // 混合快照先核对已分配的网址窗，再分配确认无普通网址的剩余窗口。
+    public static Item MatchLayout(Item layout, Item[] pages, Dictionary<Item, Item> assigned, List<Item> live,
+        IEnumerable<Item> pending = null, HashSet<IntPtr> used = null)
     {
         var remaining = live.Where(layout.Same).ToList();
         foreach (var page in pages)
@@ -207,7 +276,8 @@ static class Plan
         }
         if (remaining.Any(x => x.Urls == null || x.HasUrls))
             throw new Exception("剩余窗口有其他网页或无法核对，已跳过仅布局窗口");
-        return Match(layout, remaining);
+        return Instance(layout, pending ?? new[] { layout }, remaining.Where(x => used?.Contains(x.H) != true),
+            assigned.Keys.Any(x => layout.Same(x) && !x.HasUrls));
     }
 
     public static Rectangle Fit(Rectangle r, Rectangle from, Rectangle to)
@@ -238,8 +308,11 @@ static class Plan
         var tabs = new List<string>();
         foreach (var i in items.OrderByDescending(x => x.HasUrls))
         {
-            var was = left.FirstOrDefault(x => x.HasUrls == i.HasUrls && SameResource(i, x)) ??
-                left.FirstOrDefault(x => x.HasUrls == i.HasUrls && i.Same(x)) ?? left.FirstOrDefault(i.Same);
+            var was = left.Where(i.Same)
+                .OrderByDescending(x => x.HasUrls == i.HasUrls && SameResource(i, x))
+                .ThenByDescending(x => i.WindowToken != null && x.WindowToken == i.WindowToken)
+                .ThenByDescending(x => x.HasUrls == i.HasUrls)
+                .ThenByDescending(x => x.Desktop == i.Desktop).FirstOrDefault();
             if (was == null)
                 add.Add(i.Label);
             else
@@ -247,6 +320,8 @@ static class Plan
                 left.Remove(was);
                 if (i.Position != was.Position || i.SlideId != was.SlideId)
                     changed.Add(i.Label + " " + (i.Position ?? "仅文件"));
+                if (i.IsDesign && !DesignFiles.Unchanged(i, was))
+                    changed.Add(i.Label + " 文件或活动文档变化");
                 if (i.IsBrowser && !(was.Urls ?? Array.Empty<string>()).SequenceEqual(i.Urls ?? Array.Empty<string>()))
                     tabs.Add($"{i.Label} 桌面 {i.Number}，{was.Urls?.Length ?? 0} → {i.Urls?.Length ?? 0} 个网址");
                 if (i.Rect != was.Rect || i.Desktop != was.Desktop || i.Mode != was.Mode || i.Normal != was.Normal)

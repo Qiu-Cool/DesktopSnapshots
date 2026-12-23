@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Windows;
-using System.Diagnostics;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
@@ -15,12 +14,14 @@ using System.Threading.Tasks;
 sealed partial class MainView : Window
 {
     readonly Store store;
-    readonly StackPanel nav = new(), body = new(), foot = new();
-    readonly TextBlock status = Text("", 13, "#385B60");
+    readonly StackPanel nav = new(), body = new();
+    readonly TextBlock progress = Text("", 16, "#095E57", true);
+    readonly Grid working = new() { Background = Ink("#550D262A"), Visibility = Visibility.Collapsed };
     readonly DockPanel layout = new();
-    readonly Button add = Btn("＋  新建快照", true);
+    readonly Button add = SideButton("新建快照", "＋", true);
     readonly Button cancel = Btn("停止后续操作");
     Snapshot current;
+    TextBlock selectedName, selectedInfo;
     CancellationTokenSource pending;
     bool busy;
     static Brush Ink(string s) => new SolidColorBrush((Color)ColorConverter.ConvertFromString(s));
@@ -53,6 +54,19 @@ sealed partial class MainView : Window
   <ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Box' Property='BorderBrush' Value='#50AB9B'/></Trigger>
   <Trigger Property='IsPressed' Value='True'><Setter TargetName='Box' Property='Opacity' Value='0.68'/></Trigger>
   <Trigger Property='IsEnabled' Value='False'><Setter TargetName='Box' Property='Opacity' Value='0.46'/></Trigger></ControlTemplate.Triggers></ControlTemplate>");
+        return button;
+    }
+
+    static Button SideButton(string label, string symbol, bool primary)
+    {
+        var button = Btn(label, primary);
+        button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        var glyph = Text(symbol, 16);
+        glyph.Foreground = button.Foreground;
+        glyph.Width = 18;
+        glyph.TextAlignment = TextAlignment.Center;
+        button.Content = Bar(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center }, glyph);
+        System.Windows.Automation.AutomationProperties.SetName(button, label);
         return button;
     }
 
@@ -98,7 +112,7 @@ sealed partial class MainView : Window
     public MainView(Store data)
     {
         store = data;
-        Title = "桌面快照 v0.12";
+        Title = "桌面快照 v0.25";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Width = Math.Min(1100, SystemParameters.WorkArea.Width);
         Height = Math.Min(770, SystemParameters.WorkArea.Height);
@@ -108,33 +122,32 @@ sealed partial class MainView : Window
         Background = Brushes.White;
         UseLayoutRounding = true;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-        var root = new DockPanel
-        {
-            Background = Brushes.White
-        };
-        Frame(this, root, "桌面快照");
-        launchOnTarget = store.Settings.Visit;
         cancel.Visibility = Visibility.Collapsed;
-        cancel.Click += (s, e) => pending?.Cancel();
-        foot.Children.Add(Bar(status, cancel));
-        var footer = Box(foot, "#F1F6F6", 13, 0);
-        footer.Visibility = Visibility.Collapsed;
-        System.ComponentModel.DependencyPropertyDescriptor.FromProperty(TextBlock.TextProperty, typeof(TextBlock))
-            .AddValueChanged(status, (a, e) => footer.Visibility = string.IsNullOrEmpty(status.Text) ? Visibility.Collapsed : Visibility.Visible);
-        Dock(root, footer, System.Windows.Controls.Dock.Bottom);
-        root.Children.Add(layout);
+        cancel.Click += (_, _) =>
+        {
+            pending?.Cancel();
+            cancel.IsEnabled = false;
+            progress.Text = "正在停止…";
+        };
+        var card = Box(new StackPanel { Children = { progress, cancel } }, "#FFFFFF", 24, 12);
+        card.Width = 380;
+        card.VerticalAlignment = VerticalAlignment.Center;
+        cancel.Margin = new Thickness(0, 16, 0, 0);
+        working.Children.Add(card);
+        var layers = new Grid { Children = { layout, working, StartupPrompt() } };
+        Frame(this, layers, "桌面快照");
         var side = new DockPanel();
         add.Click += async (s, e) => await Edit(null);
         Dock(side, Space(add, 0, 8), System.Windows.Controls.Dock.Top);
-        var open = Btn("连接浏览器   ▾");
-        open.ToolTip = "选择已安装的浏览器，自动检测并尝试连接标签页";
+        var open = SideButton("连接浏览器", "▾", false);
+        open.ToolTip = "选择浏览器，查看安装步骤并检测扩展连接";
         open.Click += (a, e) =>
         {
             var menu = new ContextMenu { PlacementTarget = open, Placement = PlacementMode.Bottom };
             foreach (var id in Browsers.Ids.Where(id => File.Exists(Browsers.Installed(id))))
             {
                 var item = new Item { Type = "应用", Path = id };
-                var option = new MenuItem { Header = AppLine(item) };
+                var option = new MenuItem { Header = AppLine(item, menu: true) };
                 option.Click += async (sender, args) => await StartBrowser(item);
                 menu.Items.Add(option);
             }
@@ -155,11 +168,17 @@ sealed partial class MainView : Window
         layout.Children.Add(Scroll(body));
         Closing += (s, e) =>
         {
+            if (savingRows)
+            {
+                e.Cancel = closeAfterSave = true;
+                return;
+            }
             if (busy)
             {
                 pending?.Cancel();
+                if (countdown.Visibility == Visibility.Visible) return;
                 e.Cancel = true;
-                status.Text = "正在结束当前操作，请稍后关闭。";
+                progress.Text = "正在结束当前操作，请稍后关闭。";
             }
         };
         Refresh(store.Settings.Startup);
@@ -167,17 +186,24 @@ sealed partial class MainView : Window
 
     public FrameworkElement Surface => (FrameworkElement)Content;
 
-    public void Refresh(Guid select)
+    public void Refresh(Guid select) => DisplaySnapshots(store.List().ToList(), select);
+
+    void DisplaySnapshots(List<Snapshot> snapshots, Guid select)
     {
-        var all = store.List().OrderByDescending(s => s.Saved).ToList();
+        var all = snapshots.OrderByDescending(s => s.Saved).ToList();
         current = all.FirstOrDefault(s => s.Id == select) ?? all.FirstOrDefault();
+        beforeRemoval = null;
         BindStartup(all);
         nav.Children.Clear();
+        selectedName = null;
         foreach (var s in all)
         {
             var label = new StackPanel();
-            label.Children.Add(Text(s.Name, 15, "#164B48", true));
-            label.Children.Add(Space(Text(s.Error == null ? s.Info : "读取失败", 12, "#60767C"), 4));
+            var name = Text(s.Name, 15, "#164B48", true);
+            var info = Text(s.Error == null ? s.Info : "读取失败", 12, "#60767C");
+            if (s == current) { selectedName = name; selectedInfo = info; }
+            label.Children.Add(name);
+            label.Children.Add(Space(info, 4));
             var b = Btn("");
             b.Content = label;
             b.HorizontalContentAlignment = HorizontalAlignment.Stretch;
@@ -186,72 +212,23 @@ sealed partial class MainView : Window
             b.BorderBrush = Ink(s == current ? "#C1E5DB" : "#F5F8F9");
             b.Click += (a, e) =>
             {
-                if (Desktops.Supported()) status.Text = "";
                 Refresh(s.Id);
             };
             nav.Children.Add(Space(b, 2, 2));
         }
 
         Draw();
+        if (current?.RemovalRevision > 0) LoadRemovalBackup(current);
     }
 
-    static void SetupBrowser(Window owner, Item item, Func<Task> recheck)
-    {
-        string text = "1. 打开 " + item.Label + " 的扩展管理页面。\n" +
-            "2. 开启「开发者模式」。\n" +
-            "3. 将「" + Browsers.Extension + "」文件夹拖入页面。\n\n" +
-            "点「确定」定位文件夹。装好后回到桌面快照，程序会自动检测。";
-        if (MessageBox.Show(owner, text, "连接 " + item.Label, MessageBoxButton.OKCancel,
-            MessageBoxImage.Information) != MessageBoxResult.OK) return;
-        try
-        {
-            if (!new[] { "manifest.json", "tabs.js", "pair.js" }.All(file => File.Exists(Path.Combine(Browsers.Folder, file))))
-                throw new Exception("找不到配对组件，请检查程序旁的「浏览器网址采集拓展程序」目录。");
-            Process.Start("explorer.exe", "/select,\"" + Browsers.Folder + "\"");
-            // 确认框关闭后才订阅，避免把确认框归还焦点当成设置完成。
-            async void Returned(object sender, EventArgs args)
-            {
-                owner.Activated -= Returned;
-                await recheck();
-            }
-            owner.Activated += Returned;
-        }
-        catch (Exception ex) { MessageBox.Show(owner, ex.Message, "无法准备扩展"); }
-    }
+    // 同一份快照反复编辑时复用已解码的截图和图标。切换快照后随原始数据回收。
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<byte[], BitmapImage> pictures = new();
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Item, BitmapImage> thumbnails = new();
+    static BitmapImage Decode(byte[] bytes) => pictures.GetValue(bytes, DecodeImage);
+    static BitmapImage Thumbnail(Item item) =>
+        thumbnails.GetValue(item, i => DecodeImage(Convert.FromBase64String(i.Thumbnail)));
 
-    async Task StartBrowser(Item item, bool checkOnly = false)
-    {
-        if (busy) return;
-        Lock(true, "正在连接 " + item.Label + "…");
-        try
-        {
-            bool connected = await Worker.Run(() =>
-            {
-                bool running = Native.Order().Any(h => Native.Visible(h) &&
-                    Native.Class(h) == "Chrome_WidgetWin_1" && IsBrowserWindow(h, item.Path));
-                if (!running && !checkOnly) Adapters.Launch(item);
-                for (int n = 0; n < (running || checkOnly ? 1 : 2); n++)
-                    if (BrowserTabs.Receive(requested: new[] { item.Path }) is { Length: > 0 }) return true;
-                return false;
-            });
-            status.Text = item.Label + (connected ? " 已连接，可以保存标签页。" : " 未连接。完成设置后，新建或覆盖时会自动检测。");
-            if (!connected && !checkOnly) SetupBrowser(this, item, () => StartBrowser(item, true));
-        }
-        catch (Exception ex) { status.Text = ex.Message; }
-        finally { busy = false; layout.IsEnabled = true; }
-    }
-
-    static bool IsBrowserWindow(IntPtr h, string id)
-    {
-        try
-        {
-            using var process = Process.GetProcessById(Native.Pid(h));
-            return id.Equals(process.ProcessName, StringComparison.OrdinalIgnoreCase);
-        }
-        catch (ArgumentException) { return false; }
-    }
-
-    static BitmapImage Decode(byte[] bytes)
+    static BitmapImage DecodeImage(byte[] bytes)
     {
         var src = new BitmapImage();
         using var ms = new MemoryStream(bytes);
@@ -263,7 +240,21 @@ sealed partial class MainView : Window
         return src;
     }
 
-    static DockPanel AppLine(Item i, bool editing = false)
+    static Border WindowTag(string value)
+    {
+        var text = Text(value, 12, "#096B61");
+        text.TextWrapping = TextWrapping.NoWrap;
+        text.TextTrimming = TextTrimming.CharacterEllipsis;
+        return new Border
+        {
+            Background = Ink("#EFF1F2"), CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(6, 2, 6, 2), Margin = new Thickness(0, 2, 6, 2),
+            VerticalAlignment = VerticalAlignment.Center, Child = text, ToolTip = value
+        };
+    }
+
+    static DockPanel AppLine(Item i, bool editing = false, bool showFolder = false, bool menu = false,
+        bool missingShot = false)
     {
         var line = new DockPanel { LastChildFill = true };
         i.Icon ??= AppIcons.Read(i);
@@ -277,25 +268,32 @@ sealed partial class MainView : Window
         icon ??= Box(Text(i.Label.Substring(0, 1), 12, "#096B61", true), "#DCF0EB", 3, 4);
         icon.Margin = new Thickness(0, 0, 10, 0);
         Dock(line, icon, System.Windows.Controls.Dock.Left);
-        string label = editing ? (i.IsBrowser || i.IsWeChat ? i.Caption : i.Path + (i.CanOpen || i.Type == "未识别" ? "" : "   · 仅复用"))
-                               : (i.IsBrowser ? i.Label + (i.HasUrls ? "  ·  " + i.Urls.Length + " 个网址" : "  ·  仅窗口") : i.Label);
-        if (!string.IsNullOrEmpty(i.Position))
-        {
-            var pos = Text(i.Type == "Excel" ? "工作表 · " + i.Position : i.Position, 12, "#096B61");
-            pos.TextWrapping = TextWrapping.NoWrap;
-            pos.TextTrimming = TextTrimming.CharacterEllipsis;
-            pos.ToolTip = i.Position;
-            // 窄列中长表名独占第二行，避免把工作簿文件名挤掉。
-            Dock(line, pos, i.Type == "Excel" ? System.Windows.Controls.Dock.Bottom : System.Windows.Controls.Dock.Right);
-        }
-        var name = Text(label, editing ? 13 : 14);
+        var parts = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        var name = Text(editing && i.Type != "应用" ? i.Path : i.Label, editing ? 13 : 14);
         if (!editing)
         {
-            name.TextTrimming = TextTrimming.CharacterEllipsis;
             name.TextWrapping = TextWrapping.NoWrap;
+            name.TextTrimming = TextTrimming.CharacterEllipsis;
         }
-        line.ToolTip = i.HasUrls ? string.Join("\n", i.Urls) : i.Path;
-        line.Children.Add(name);
+        name.Margin = new Thickness(0, 0, 8, 0);
+        parts.Children.Add(name);
+        void Tag(string value)
+        {
+            if (!string.IsNullOrEmpty(value)) parts.Children.Add(WindowTag(value));
+        }
+        if (!menu)
+        {
+            Tag(i.Position);
+            if (i.Type == "应用" && (editing || !i.IsWeChat)) Tag(i.Hint);
+            if (i.HasUrls)
+                Tag(string.Join("、", i.Urls.Select(u => new Uri(u).Host).Distinct().Take(3)));
+            if (showFolder) Tag(Path.GetDirectoryName(i.Path));
+            if (i.Mode == "最小化") Tag("最小化");
+            else if (missingShot) Tag("无单窗图");
+        }
+        line.ToolTip = i.HasFiles ? string.Join("\n", i.Files.Select(f =>
+            (DesignFiles.Equal(f, i.ActiveFile) ? "当前 · " : "") + f)) : i.HasUrls ? string.Join("\n", i.Urls) : i.Path;
+        line.Children.Add(parts);
         return line;
     }
 
@@ -319,29 +317,30 @@ sealed partial class MainView : Window
 
     DockPanel PreviewLine(Item item, bool hasShots)
     {
-        var line = AppLine(item);
-        if (!hasShots) return line;
-        FrameworkElement side = Text(item.Mode == "最小化" ? "最小化" : "无单窗图", 11, "#60767C");
-        if (!string.IsNullOrEmpty(item.Thumbnail))
+        bool sameName = (item.Type == "PDF" || item.Type == "PPT" || item.Type == "Word" || item.Type == "Excel") &&
+            current.Items.Any(x => x.Type == item.Type && !x.Same(item) &&
+                string.Equals(x.Label, item.Label, StringComparison.OrdinalIgnoreCase));
+        Image thumb = null;
+        if (hasShots && !string.IsNullOrEmpty(item.Thumbnail))
         {
             try
             {
-                var src = Decode(Convert.FromBase64String(item.Thumbnail));
-                var thumb = new Image { Source = src, Width = 57, Height = 34, Stretch = Stretch.Uniform,
+                var src = Thumbnail(item);
+                thumb = new Image { Source = src, Width = 57, Height = 34, Stretch = Stretch.Uniform,
                     ToolTip = "查看单窗截图", Cursor = System.Windows.Input.Cursors.Hand };
                 thumb.MouseLeftButtonUp += (a, b) => Enlarge(src, item.Label);
-                side = thumb;
             }
             catch { /* 损坏的缩略图不阻止使用布局。 */ }
         }
+        var line = AppLine(item, showFolder: sameName, missingShot: hasShots && thumb == null);
+        if (thumb == null) return line;
         var row = new DockPanel();
-        side.Margin = new Thickness(6, 0, 0, 0);
-        Dock(row, side, System.Windows.Controls.Dock.Right);
+        thumb.Margin = new Thickness(6, 0, 0, 0);
+        Dock(row, thumb, System.Windows.Controls.Dock.Right);
         row.Children.Add(line);
         return row;
     }
 
-    bool launchOnTarget;
     void Draw()
     {
         body.Children.Clear();
@@ -359,30 +358,28 @@ sealed partial class MainView : Window
         }
 
         var title = new StackPanel();
-        title.Children.Add(Text(current.Name, 23, "#1B333A", true));
+        title.Children.Add(EditableTitle(current));
         title.Children.Add(Space(Text("保存于 " + current.Saved.ToString("yyyy-MM-dd  HH:mm"), 13, "#60767C"), 5));
+        undo = Btn("还原上一版");
+        undo.Visibility = beforeRemoval == null ? Visibility.Collapsed : Visibility.Visible;
+        undo.ToolTip = "撤销最近一次移除，当前窗口保持不变";
+        undo.Click += (_, _) =>
+        {
+            if (!busy && beforeRemoval != null) ChangeRows(current, null);
+        };
+        var delete = Btn("删除");
+        delete.Foreground = Ink("#AB342D");
+        delete.ToolTip = "删除这份快照";
+        delete.Click += (_, _) => DeleteSnapshot(current);
         var overwrite = Btn("覆盖");
         overwrite.Click += async (s, e) => await Edit(current);
         var restore = Btn("恢复", true);
         restore.IsEnabled = overwrite.IsEnabled = Desktops.Supported();
         restore.Click += async (s, e) => await Execute(null);
-        body.Children.Add(Space(Bar(title, overwrite, restore), 0, 20));
-        var direct = new CheckBox
-        {
-            Content = "在原桌面打开缺失项（会切换桌面，完成后返回）",
-            IsChecked = launchOnTarget, Foreground = Ink("#385B60"), FontSize = 13
-        };
-        direct.Click += (sender, args) =>
-        {
-            try
-            {
-                store.Configure(store.Settings.Startup, direct.IsChecked == true);
-                launchOnTarget = store.Settings.Visit;
-                status.Text = launchOnTarget ? "已保存。手动恢复和启动恢复都可能短暂切换桌面。" : "已关闭自动切换桌面。";
-            }
-            catch (Exception ex) { direct.IsChecked = launchOnTarget; status.Text = "设置保存失败　" + ex.Message; }
-        };
-        body.Children.Add(Space(direct, 0, 12));
+        snapshotCommands = Bar(delete, overwrite, restore);
+        snapshotCommands.HorizontalAlignment = HorizontalAlignment.Right;
+        snapshotCommands.IsEnabled = !savingRows;
+        body.Children.Add(Space(Bar(title, undo, snapshotCommands), 0, 20));
         var grid = new UniformGrid
         {
             Columns = current.Groups.Count() == 1 ? 1 : 2
@@ -395,7 +392,7 @@ sealed partial class MainView : Window
             };
             var p = current.Images.FirstOrDefault(x => x.Desktop == group.Key);
             var heading = Text("桌面 " + group.First().Number, 15, "#1C3B40", true);
-            col.Children.Add(Space(Bar(heading, Text(p?.Composite == true ? "合成预览" : "", 12, "#60767C")), 0, 8));
+            col.Children.Add(Space(heading, 0, 8));
             UIElement image = Text(p == null ? "未保存截图" : "无可用画面", 13, "#59737B");
             if (p?.Image != null)
             {
@@ -425,40 +422,65 @@ sealed partial class MainView : Window
                 col.Children.Add(new Border
                 {
                     Child = PreviewLine(i, hasShots), Padding = new Thickness(5, 7, 4, 7),
+                    Background = Brushes.Transparent, ContextMenu = WindowMenu(current, i),
                     BorderBrush = Ink("#E5ECED"), BorderThickness = new Thickness(0, 0, 0, 1)
                 });
             grid.Children.Add(col);
         }
 
         body.Children.Add(grid);
-        if (store.HasBackup(current.Id))
-        {
-            var undo = Btn("还原上一版记录");
-            undo.HorizontalAlignment = HorizontalAlignment.Right;
-            undo.Click += (a, e) =>
-            {
-                if (MessageBox.Show(this, "仅还原这条记录，当前窗口保持不变。", "还原上一版", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
-                    return;
-                try
-                {
-                    store.Undo(current);
-                    Refresh(current.Id);
-                    status.Text = "已还原上一版。";
-                }
-                catch (Exception ex)
-                {
-                    status.Text = ex.Message;
-                }
-            };
-            body.Children.Add(Space(undo, 18));
-        }
     }
 
-    void Lock(bool value, string message)
+    void BeginWork(string message)
     {
-        busy = value;
-        layout.IsEnabled = !value;
-        status.Text = message;
+        busy = true;
+        layout.IsEnabled = false;
+        progress.Text = message;
+        working.Visibility = Visibility.Visible;
+    }
+
+    void EndWork()
+    {
+        working.Visibility = Visibility.Collapsed;
+        layout.IsEnabled = true;
+        busy = false;
+    }
+
+    void ShowNotice() => Warn(this, "桌面快照", store.TakeNotice());
+
+    // 最小化更新或用户暂时离开时，等回到工具窗口再提示。
+    internal void Warn(Window owner, string title, string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return;
+        if (!owner.IsLoaded || owner.WindowState == WindowState.Minimized)
+        {
+            void OnReady(object sender, EventArgs args)
+            {
+                if (!owner.IsLoaded || owner.WindowState == WindowState.Minimized) return;
+                owner.ContentRendered -= OnReady;
+                owner.StateChanged -= OnReady;
+                Warn(owner, title, message);
+            }
+            owner.ContentRendered += OnReady;
+            owner.StateChanged += OnReady;
+            return;
+        }
+        var popup = new Window
+        {
+            Owner = owner, Title = title, Width = 440, SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ShowInTaskbar = false, FontFamily = owner.FontFamily
+        };
+        var ok = Btn("知道了", true);
+        ok.IsDefault = true;
+        popup.PreviewKeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Escape) popup.Close(); };
+        ok.HorizontalAlignment = HorizontalAlignment.Right;
+        ok.Click += (_, _) => popup.Close();
+        var content = Scroll(Text(message, 15));
+        content.MaxHeight = Math.Min(320, SystemParameters.WorkArea.Height * 0.5);
+        Frame(popup, new StackPanel { Margin = new Thickness(24, 14, 24, 22),
+            Children = { content, Space(ok, 22) } }, title);
+        popup.ShowDialog();
     }
 
     internal static CheckBox Choice(Item item)
@@ -485,7 +507,7 @@ sealed partial class MainView : Window
             int n = boxes.Count(b => b.IsChecked == true);
             all.IsEnabled = total > 0;
             all.IsChecked = n == 0 ? false : n == total ? true : (bool?)null;
-            count.Text = $"已选 {n} / {total}" + (total == boxes.Count ? "" : $"　另有 {boxes.Count - total} 项无法识别");
+            count.Text = $"已选 {n} / {total}" + (total == boxes.Count ? "" : $"　另有 {boxes.Count - total} 项无法存快照");
         }
         all.Click += (a, e) =>
         {
@@ -510,28 +532,49 @@ sealed partial class MainView : Window
         item.Urls = probe.Urls;
         item.WebNotice = probe.WebNotice;
         box.Content = AppLine(item, true);
-        box.ToolTip = item.HasUrls ? string.Join("\n", item.Urls) : null;
+        box.ToolTip = item.HasUrls ? string.Join("\n", item.Urls) : item.WebNotice;
     }
 
-    async Task Edit(Snapshot original)
+    internal static string[] CaptureModes(bool local) =>
+        new[] { local ? "当前桌面" : "完整桌面", "只截勾选窗口", "不保存截图" };
+
+    internal static (List<Item> items, bool local, int count) ScanWorkspace(Snapshot original)
+    {
+        var d = new Desktops();
+        if (original != null) d.Guard(original.Items.Select(i => i.Desktop));
+        var items = Native.Scan(d);
+        DesignFiles.Capture(items);
+        foreach (var i in items)
+        {
+            i.Icon = AppIcons.Read(i);
+            if (i.IsBrowser) i.WebNotice = "正在读取网址…";
+        }
+        return (items, d.LocalOnly, d.LocalOnly ? 0 : d.Ids.Length);
+    }
+
+    internal static Dictionary<Item, CheckBox> RefreshChoices(IEnumerable<Item> items, Dictionary<Item, CheckBox> previous)
+    {
+        var selected = new Dictionary<Item, CheckBox>();
+        foreach (var item in items)
+        {
+            var box = Choice(item);
+            if (box.IsEnabled && previous.Any(p => p.Value.IsEnabled && p.Value.IsChecked == false &&
+                p.Key.H == item.H && p.Key.Pid == item.Pid && p.Key.WindowToken == item.WindowToken && p.Key.Same(item)))
+                box.IsChecked = false;
+            selected.Add(item, box);
+        }
+        return selected;
+    }
+
+    internal async Task Edit(Snapshot original,
+        Func<Snapshot, (List<Item> items, bool local, int count)> scan = null,
+        Action<IEnumerable<Item>, CancellationToken> readTabs = null)
     {
         if (busy)
             return;
-        Lock(true, "正在读取各桌面的窗口…");
+        BeginWork("正在读取各桌面的窗口…");
         try
         {
-            var (choices, localOnly, desktopCount) = await Worker.Run(() =>
-            {
-                var d = new Desktops();
-                if (original != null) d.Guard(original.Items.Select(i => i.Desktop));
-                var items = Native.Scan(d);
-                foreach (var i in items)
-                    i.Icon = AppIcons.Read(i);
-                return (items, d.LocalOnly, d.LocalOnly ? 0 : d.Ids.Length);
-            });
-            var browsers = choices.Where(i => i.IsBrowser).ToArray();
-            foreach (var i in browsers)
-                i.WebNotice = "正在读取网址…";
             var selected = new Dictionary<Item, CheckBox>();
             var dialog = new Window
             {
@@ -568,20 +611,19 @@ sealed partial class MainView : Window
             // 旧版只有开关。原来开启截图的记录采用整屏，仍显示采集范围并允许更改。
             var capture = new ComboBox
             {
-                ItemsSource = localOnly ? new[] { "当前桌面（兼容模式，含任务栏和未勾选内容）", "只截勾选窗口", "不保存截图" } : new[] { "完整桌面（含任务栏和未勾选的可见内容）", "只截勾选窗口", "不保存截图", "逐桌面实拍（会切换并返回，含未勾选的可见内容）" },
+                ItemsSource = CaptureModes(false),
+                ToolTip = "完整桌面可能包含未勾选的内容。开启截图还会保存勾选窗口的单窗图。",
                 SelectedIndex = original == null ? 0 : original.Images.Count == 0 ? 2 :
                     original.Images.Any(p => p.Full || p.Note?.StartsWith("窗口截图") == true) ? 0 : 1,
                 FontSize = 13, Padding = new Thickness(6)
             };
             Dock(panel, Space(capture, 3, 4), System.Windows.Controls.Dock.Top);
-            var privacy = Text("开启截图会另存勾选窗口的单窗图，包含被遮挡的内容。", 12, "#6A5952");
-            Dock(panel, Space(privacy, 0, 8), System.Windows.Controls.Dock.Top);
-            var setup = Space(new WrapPanel(), 0, 6);
-            setup.Visibility = Visibility.Collapsed;
+            var setup = new WrapPanel();
+            var retry = Btn("重新检测");
             Dock(panel, setup, System.Windows.Controls.Dock.Top);
-            var all = new CheckBox { Content = "全选", VerticalAlignment = VerticalAlignment.Center };
-            var count = Text("", 12, "#59737B");
-            Dock(panel, Space(Bar(all, count), 4, 4), System.Windows.Controls.Dock.Top);
+            var selection = new ContentControl();
+            selection.VerticalAlignment = VerticalAlignment.Center;
+            Dock(panel, Space(Bar(selection, retry), 4, 4), System.Windows.Controls.Dock.Top);
             var rows = new StackPanel();
             var notice = Text("", 12, "#6A5952");
             var save = Btn(original == null ? "保存快照" : "核对并覆盖", true);
@@ -590,81 +632,105 @@ sealed partial class MainView : Window
             back.Click += (a, b) => dialog.Close();
             Dock(panel, Space(Bar(notice, back, save), 14), System.Windows.Controls.Dock.Bottom);
             panel.Children.Add(Scroll(rows));
-            foreach (var g in choices.GroupBy(i => i.Number).OrderBy(g => g.Key))
+            var snap = new Snapshot
             {
-                rows.Children.Add(Space(Text(localOnly ? "兼容模式 · 仅当前桌面" : "桌面 " + g.Key, 15, "#096B61", true), 10, 4));
-                foreach (var i in g)
-                {
-                    var cb = Choice(i);
-                    selected.Add(i, cb);
-                    rows.Children.Add(cb);
-                }
-            }
+                Id = original?.Id ?? Guid.NewGuid(),
+                Revision = original?.Revision ?? 0
+            };
+            var reading = new CancellationTokenSource();
+            var token = reading.Token;
+            dialog.Closed += (sender, args) =>
+            {
+                reading.Cancel();
+                if (retry.IsEnabled) reading.Dispose();
+            };
+            save.IsEnabled = false;
+            dialog.Loaded += async (sender, args) => await Detect();
+            retry.Click += async (sender, args) => await Detect();
 
-            BindSelection(selected.Values, all, count);
-            if (browsers.Length > 0)
+            // 初次打开、手动重测和连接向导返回都重新枚举。每轮使用独立条目和全选控件。
+            async Task Detect()
             {
-                var reading = new CancellationTokenSource();
-                dialog.Closed += (sender, args) => reading.Cancel();
-                save.IsEnabled = false;
-                dialog.Loaded += async (sender, args) => await ReadTabs();
-                async Task ReadTabs()
+                if (token.IsCancellationRequested || !retry.IsEnabled) return;
+                retry.IsEnabled = save.IsEnabled = false;
+                setup.Children.Clear();
+                selection.Content = null;
+                rows.Children.Clear();
+                notice.Text = "正在检测各桌面…";
+                try
                 {
-                    if (!dialog.IsVisible || reading.IsCancellationRequested) return;
-                    setup.Visibility = Visibility.Collapsed;
-                    save.IsEnabled = false;
-                    notice.Text = "正在核对浏览器标签页…";
-                    // 先让名称框获得焦点。异步完成后保留用户已经调整的勾选。
-                    var probe = browsers.Select(i => new Item { Type = i.Type, Path = i.Path, H = i.H, Rect = i.Rect, Mode = i.Mode }).ToArray();
-                    await Worker.Run(() => { BrowserTabs.Read(probe, reading.Token); return true; });
-                    if (!dialog.IsVisible)
-                        return;
-                    for (int n = 0; n < browsers.Length; n++)
+                    var (choices, localOnly, desktopCount) = await Worker.Run(() => (scan ?? ScanWorkspace)(original));
+                    if (token.IsCancellationRequested) return;
+                    snap.DesktopCount = desktopCount;
+                    int mode = capture.SelectedIndex;
+                    capture.ItemsSource = CaptureModes(localOnly);
+                    capture.SelectedIndex = mode;
+                    selected = RefreshChoices(choices, selected);
+                    foreach (var g in choices.GroupBy(i => i.Number).OrderBy(g => g.Key))
                     {
-                        var i = browsers[n];
-                        UpdateBrowserChoice(selected[i], i, probe[n]);
+                        rows.Children.Add(Space(Text(localOnly ? "兼容模式 · 仅当前桌面" : "桌面 " + g.Key, 15, "#096B61", true), 10, 4));
+                        foreach (var i in g) rows.Children.Add(selected[i]);
                     }
-                    setup.Children.Clear();
+                    if (choices.Count == 0) rows.Children.Add(Text("未找到可保存的窗口。"));
+                    var all = new CheckBox { Content = "全选", VerticalAlignment = VerticalAlignment.Center };
+                    var count = Text("", 12, "#59737B");
+                    count.Margin = new Thickness(12, 0, 10, 0);
+                    selection.Content = new StackPanel { Orientation = Orientation.Horizontal, Children = { all, count } };
+                    BindSelection(selected.Values, all, count);
+
+                    var browsers = choices.Where(i => i.IsBrowser).ToArray();
+                    if (browsers.Length > 0)
+                    {
+                        notice.Text = "正在核对浏览器标签页…";
+                        var probe = browsers.Select(i => new Item { Type = i.Type, Path = i.Path, H = i.H, Rect = i.Rect, Mode = i.Mode }).ToArray();
+                        await Worker.Run(() => { (readTabs ?? BrowserTabs.Read)(probe, token); return true; });
+                        if (token.IsCancellationRequested) return;
+                        for (int n = 0; n < browsers.Length; n++)
+                            UpdateBrowserChoice(selected[browsers[n]], browsers[n], probe[n]);
+                    }
                     foreach (var group in browsers.Where(i => i.WebNotice?.StartsWith("未连接") == true)
                         .GroupBy(i => i.Path, StringComparer.OrdinalIgnoreCase))
                     {
                         var item = group.First();
                         var configure = Btn("连接 " + item.Label);
-                        configure.Click += (a, e) => SetupBrowser(dialog, item, ReadTabs);
+                        configure.Click += async (a, e) =>
+                        {
+                            await SetupBrowser(dialog, item);
+                            await Detect();
+                        };
                         setup.Children.Add(configure);
                     }
-                    if (browsers.Any(i => !i.HasUrls))
-                    {
-                        var retry = Btn("重新检测");
-                        retry.Click += async (a, e) => await ReadTabs();
-                        setup.Children.Add(retry);
-                        setup.Visibility = Visibility.Visible;
-                    }
                     notice.Text = "";
-                    save.IsEnabled = true;
+                    save.IsEnabled = selected.Values.Any(b => b.IsEnabled);
+                }
+                catch (Exception ex)
+                {
+                    if (!token.IsCancellationRequested)
+                    {
+                        notice.Text = "";
+                        Warn(dialog, "检测失败，请重试", ex.Message);
+                    }
+                }
+                finally
+                {
+                    if (token.IsCancellationRequested) reading.Dispose();
+                    retry.IsEnabled = true;
                 }
             }
-            if (choices.Count == 0)
-                rows.Children.Add(Text("未找到可保存的窗口。"));
-            var snap = new Snapshot
-            {
-                Id = original?.Id ?? Guid.NewGuid(),
-                DesktopCount = desktopCount,
-                Revision = original?.Revision ?? 0
-            };
+
             save.Click += (a, b) =>
             {
                 snap.Name = name.Text.Trim();
                 snap.Items = selected.Where(p => p.Value.IsChecked == true).Select(p => p.Key).ToList();
                 if (snap.Name == "" || snap.Items.Count == 0)
                 {
-                    notice.Text = "请填写名称并至少选择一项。";
+                    Warn(dialog, "无法保存", "请填写名称并至少选择一项。");
                     return;
                 }
 
                 if (store.List().Any(x => x.Id != snap.Id && string.Equals(x.Name, snap.Name, StringComparison.OrdinalIgnoreCase)))
                 {
-                    notice.Text = "名称已经存在。";
+                    Warn(dialog, "无法保存", "名称已经存在，请使用其他名称。");
                     return;
                 }
 
@@ -678,16 +744,12 @@ sealed partial class MainView : Window
                 dialog.DialogResult = true;
             };
             if (dialog.ShowDialog() != true)
-            {
-                status.Text = "已取消，原记录不变。";
                 return;
-            }
 
             var ownerHandle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
             var images = capture.SelectedIndex != 2;
-            var visitAll = capture.SelectedIndex == 3;
-            var full = capture.SelectedIndex == 0 || visitAll;
-            status.Text = images ? "正在保存桌面截图…" : "正在保存…";
+            var full = capture.SelectedIndex == 0;
+            progress.Text = images ? "正在保存桌面截图…" : "正在保存…";
             await Worker.Run(() =>
             {
                 var desktops = new Desktops();
@@ -697,6 +759,7 @@ sealed partial class MainView : Window
                 if (full && desktops.Of(ownerHandle) != active)
                     throw new Exception("当前桌面已切换，请重新保存");
                 var live = Native.Scan(desktops);
+                DesignFiles.Capture(live);
                 if (snap.Items.Any(x => x.HasUrls))
                     BrowserTabs.Read(live.Where(v => snap.Items.Any(i => i.HasUrls && i.Same(v))));
                 foreach (var i in snap.Items)
@@ -704,6 +767,8 @@ sealed partial class MainView : Window
                     var match = live.FirstOrDefault(x => x.H == i.H && x.Pid == i.Pid && x.Same(i));
                     if (match == null || match.Desktop != i.Desktop)
                         throw new Exception("窗口已发生变化，请重新采集。");
+                    if (i.IsDesign && !DesignFiles.Unchanged(i, match))
+                        throw new Exception(i.Label + " 文件或活动文档已变化，请重新检测。");
                     if (i.HasUrls && (!match.HasUrls || !i.Urls.SequenceEqual(match.Urls)))
                         throw new Exception(i.Label + " 标签页已变化或连接已断开，请重新采集。");
                     i.Display = match.Display;
@@ -729,22 +794,49 @@ sealed partial class MainView : Window
                             ShowActivated = false;
                             Show();
                         }
-                    }), visitAll);
+                    }));
                 store.Save(snap);
                 return true;
             });
             Refresh(snap.Id);
-            status.Text = "已保存";
+            ShowNotice();
         }
         catch (Exception e)
         {
-            status.Text = "保存失败　" + e.Message;
+            Warn(this, "保存失败", e.Message);
         }
         finally
         {
-            busy = false;
-            layout.IsEnabled = true;
+            EndWork();
         }
+    }
+
+    internal void ShowIssues(string heading, IEnumerable<string> issues, Outcome result = null)
+    {
+        if (result?.Stopped == true) return;
+        if (result?.Notices.Count > 0)
+        {
+            var notes = new StackPanel();
+            foreach (var note in result.Notices)
+                notes.Children.Add(Text($"桌面 {note.Key.Number}　{note.Value}", 13, "#355A60"));
+            body.Children.Insert(1, Space(Box(notes, "#EDF5F5"), 0, 12));
+            ((FrameworkElement)body.Children[0]).BringIntoView();
+        }
+        var lines = issues.ToArray();
+        if (lines.Length == 0) return;
+        var detail = new StackPanel();
+        detail.Children.Add(Text(heading, 14, "#845423", true));
+        foreach (var line in lines)
+            detail.Children.Add(Space(Text(line, 13, "#825623"), 6));
+        if (result?.Failed.Count > 0)
+        {
+            var retry = Btn("只重试未完成项");
+            retry.HorizontalAlignment = HorizontalAlignment.Left;
+            retry.Click += async (a, b) => await Execute(result);
+            detail.Children.Add(Space(retry, 10));
+        }
+        body.Children.Insert(1, Space(Box(detail, "#FFF5E4"), 0, 12));
+        ((FrameworkElement)body.Children[0]).BringIntoView();
     }
 
     async Task Execute(Outcome prior)
@@ -752,41 +844,29 @@ sealed partial class MainView : Window
         if (busy)
             return;
         Draw();
-        Lock(true, "正在核对窗口…");
+        BeginWork("正在核对窗口…");
+        cancel.IsEnabled = true;
         pending = new CancellationTokenSource();
         cancel.Visibility = Visibility.Visible;
         try
         {
             var result = await Worker.Run(() => Restore.Run(current, prior, pending.Token, m => Dispatcher.Invoke(() =>
             {
-                status.Text = m;
-            }), launchOnTarget));
-            status.Text = result.Summary;
-            if (result.Failed.Count > 0)
-            {
-                var detail = new StackPanel();
-                detail.Children.Add(Text("未完成的项目", 14, "#845423", true));
-                foreach (var f in result.Failed)
-                    detail.Children.Add(Space(Text($"桌面 {f.Key.Number}　{f.Key.Label}　{f.Value}", 13, "#825623"), 6));
-                var retry = Btn("只重试未完成项");
-                retry.HorizontalAlignment = HorizontalAlignment.Left;
-                retry.Click += async (a, b) => await Execute(result);
-                detail.Children.Add(Space(retry, 10));
-                body.Children.Insert(1, Space(Box(detail, "#FFF5E4"), 0, 12));
-            }
+                if (!pending.IsCancellationRequested) progress.Text = m;
+            })));
+            ShowIssues(result.Failed.Count > 0 ? "未完成的项目" : "恢复提示", result.Issues(), result);
         }
-        catch (OperationCanceledException) { status.Text = "已停止恢复。"; }
+        catch (OperationCanceledException) { }
         catch (Exception e)
         {
-            status.Text = "恢复中断　" + e.Message;
+            ShowIssues("恢复中断", new[] { e.Message });
         }
         finally
         {
             pending.Dispose();
             pending = null;
             cancel.Visibility = Visibility.Collapsed;
-            busy = false;
-            layout.IsEnabled = true;
+            EndWork();
         }
     }
 }

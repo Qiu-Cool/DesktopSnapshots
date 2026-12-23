@@ -30,15 +30,28 @@ static class Worker
 sealed class Outcome
 {
     public readonly Dictionary<Item, string> Failed = new();
+    public readonly Dictionary<Item, string> Notices = new();
     public readonly Dictionary<Item, Item> Live = new();
     public bool WeChatUnverified, Stopped;
-    public string Summary => Stopped ? "已停止，保留已启动程序" : WeChatUnverified ? "微信窗口已就位，未能核验画面" : Failed.Count == 0 ? "已恢复" : "";
+    public void SkipCodex(Item item, bool ambiguous)
+    {
+        Notices[item] = ambiguous
+            ? "Codex 已打开多个窗口，无法确定该用哪一扇，已跳过。"
+            : "Codex 已打开，现有窗口已分配给快照中的其他位置，已跳过。";
+    }
+    public IEnumerable<string> Issues()
+    {
+        if (Stopped) yield break;
+        foreach (var f in Failed)
+            yield return $"桌面 {f.Key.Number}　{f.Key.Label}　{f.Value}";
+        if (WeChatUnverified) yield return "微信窗口已就位，未能核验画面。";
+    }
 }
 
 static class Restore
 {
-    // 单个 STA 负责匹配、切换桌面和归位。外部进程并行加载，不并发访问 COM 或浏览器监听端口。
-    internal static void Schedule(List<Item> tasks, bool onTarget, CancellationToken stop,
+    // 单个 STA 负责匹配和归位。外部进程并行加载，不并发访问 COM 或浏览器监听端口。
+    internal static void Schedule(List<Item> tasks, CancellationToken stop,
         Func<Item, IEnumerable<bool>> recover, Action<Item, string> finish, Action<bool> nextRound)
     {
         string Key(Item i) => i.IsWeChat ? "微信" : i.Type == "应用" || i.IsFolder ? i.Key : i.Type;
@@ -53,7 +66,6 @@ static class Restore
                     foreach (var i in queue.Concat(active.Keys)) finish(i, "已停止，保留已启动程序");
                     break;
                 }
-                var desktop = active.Count > 0 ? active.Keys.First().Desktop : queue[0].Desktop;
                 var reserved = new HashSet<string>(active.Keys.Select(Key), StringComparer.OrdinalIgnoreCase);
                 // 每轮同资源只推进一次，防止用旧清单二次启动。就绪后立即给独立项目腾出位置。
                 foreach (var i in active.Keys.Concat(queue).ToArray())
@@ -61,7 +73,7 @@ static class Restore
                     if (stop.IsCancellationRequested || active.Count >= 3 && !active.ContainsKey(i)) break;
                     if (!active.TryGetValue(i, out var step))
                     {
-                        if (!reserved.Add(Key(i)) || (onTarget && i.Desktop != desktop)) continue;
+                        if (!reserved.Add(Key(i))) continue;
                         queue.Remove(i);
                         active[i] = step = recover(i).GetEnumerator();
                     }
@@ -96,12 +108,19 @@ static class Restore
         foreach (var item in s.Items) item.Desktop = map[item.Desktop];
     }
 
-    public static Outcome Run(Snapshot s, Outcome previous, CancellationToken stop, Action<string> progress, bool launchOnTarget = false)
+    public static Outcome Run(Snapshot s, Outcome previous, CancellationToken stop, Action<string> progress)
     {
         s.Validate();
+        // 旧版可选的微信子窗口只保留展示，不参与建桌面、匹配或重试。
+        if (s.Items.Any(i => i.UnsupportedChild))
+        {
+            var items = s.Items.Where(i => !i.UnsupportedChild).ToList();
+            if (items.Count == 0) throw new Exception("仅含无法存快照的子窗口，没有可恢复的窗口。");
+            s = new Snapshot { Items = items, DesktopCount = s.DesktopCount };
+        }
         var d = new Desktops();
         d.Guard(s.Items.Select(i => i.Desktop));
-        if (d.LocalOnly) return RunReady(s, previous, stop, progress, launchOnTarget, d);
+        if (d.LocalOnly) return RunReady(s, previous, stop, progress, d);
         int needed = Required(s);
         if (needed > d.Ids.Length)
         {
@@ -109,8 +128,6 @@ static class Restore
             d = d.EnsureCount(needed, stop);
         }
         stop.ThrowIfCancellationRequested();
-        if (s.Items.All(i => d.Ids.Contains(i.Desktop)))
-            return RunReady(s, previous, stop, progress, launchOnTarget, d);
 
         // 关联仅限本次恢复。保持条目对象不变，便于重试沿用已成功的窗口。
         var originals = s.Items.Select(i => i.Desktop).ToArray();
@@ -118,7 +135,7 @@ static class Restore
         try
         {
             Remap(s, d.Ids);
-            return RunReady(s, previous, stop, progress, launchOnTarget, d);
+            return RunReady(s, previous, stop, progress, d);
         }
         finally
         {
@@ -127,18 +144,21 @@ static class Restore
         }
     }
 
-    static Outcome RunReady(Snapshot s, Outcome previous, CancellationToken stop, Action<string> progress, bool launchOnTarget, Desktops d)
+    static Outcome RunReady(Snapshot s, Outcome previous, CancellationToken stop, Action<string> progress, Desktops d)
     {
         var ids = d.Ids;
         var result = new Outcome();
         bool MixedLayout(Item i) => i.IsBrowser && !i.HasUrls && s.Items.Any(x => x.HasUrls && i.Same(x));
         var tasks = s.Items.Where(i => previous == null || previous.Failed.ContainsKey(i))
-            .OrderBy(MixedLayout).ThenBy(i => launchOnTarget ? i.Number : 0).ThenByDescending(i => i.Z).ToList();
+            .OrderBy(MixedLayout).ThenByDescending(i => i.Z).ToList();
         var used = new HashSet<IntPtr>();
         if (previous != null)
             foreach (var pair in previous.Live)
             {
-                if (!tasks.Contains(pair.Key) && Native.Valid(pair.Value))
+                if (tasks.Contains(pair.Key)) continue;
+                if (!Native.Valid(pair.Value))
+                    result.Failed[pair.Key] = "上次已恢复的窗口已关闭或发生变化，请重试";
+                else
                 {
                     result.Live[pair.Key] = pair.Value;
                     used.Add(pair.Value.H);
@@ -146,9 +166,11 @@ static class Restore
             }
 
         Dictionary<Item, Item> codex = null;
+        var unconfirmed = new HashSet<Item>();
+        var designApps = new Dictionary<Item, object>();
+        IEnumerable<Item> Pending() => tasks.Where(i => !result.Live.ContainsKey(i));
         var pendingFolders = new HashSet<Item>(tasks.Where(i => i.IsFolder && ids.Contains(i.Desktop)));
         var waitingFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        using var visit = launchOnTarget ? new DesktopVisit(() => d.Active, d.SwitchTo) : null;
         List<Item> scan = null;
         List<Item> Scan() => scan ??= Native.Scan(d, readPosition: false);
         // 每次让出执行权后，其他进程可以同时加载。相同轮次复用同一份窗口清单。
@@ -157,8 +179,10 @@ static class Restore
             progress($"正在恢复桌面 {item.Number}　{item.Label}");
             if (!ids.Contains(item.Desktop))
                 throw new Exception("原虚拟桌面已不存在");
-            if (!item.IsFolder && item.Type != "Codex" && Plan.Duplicate(item, s.Items))
-                throw new Exception("同一资源有多扇窗口，无法唯一匹配");
+            if (item.IsWeChat && Plan.Duplicate(item, s.Items))
+                throw new Exception("微信主窗口无法重复分配");
+            if (unconfirmed.Any(i => i.HasUrls == item.HasUrls && Plan.SameResource(item, i)))
+                throw new Exception("同一内容的上次打开尚未确认，请稍后重试");
             var apps = Scan();
             bool mixed = MixedLayout(item);
             if (item.HasUrls || mixed)
@@ -166,8 +190,8 @@ static class Restore
             if (stop.IsCancellationRequested)
                 throw new Exception("已停止");
             Item MatchMixed(List<Item> scanned) => Plan.MatchLayout(item,
-                s.Items.Where(x => x.HasUrls && item.Same(x)).ToArray(), result.Live, scanned);
-            Item live;
+                s.Items.Where(x => x.HasUrls && item.Same(x)).ToArray(), result.Live, scanned, Pending(), used);
+            Item live = null;
             if (item.Type == "Codex")
             {
                 codex ??= Plan.CodexWindows(tasks, apps.Where(x => !used.Contains(x.H)));
@@ -175,29 +199,69 @@ static class Restore
                     live = apps.SingleOrDefault(x => x.H == original.H && x.Pid == original.Pid && item.Same(x))
                         ?? throw new Exception("原 Codex 窗口已关闭，请重试");
                 else if (apps.Any(item.Same))
-                    throw new Exception("缺少可单独分配的 Codex 窗口，请新开一扇后重试");
-                else live = null;
+                {
+                    result.SkipCodex(item, apps.Any(x => item.Same(x) && !used.Contains(x.H) &&
+                        !codex.Values.Any(v => v.H == x.H)));
+                    yield break;
+                }
+            }
+            else if (item.IsOffice)
+            {
+                var wait = new OfficeWait(item);
+                while (true)
+                {
+                    stop.ThrowIfCancellationRequested();
+                    live = Plan.Instance(item, Pending(), apps.Where(x => !used.Contains(x.H)));
+                    if (live == null && apps.Any(item.Same))
+                        throw new Exception("文档窗口已分配给其他条目，请先为文件另开窗口");
+                    if (wait.Confirmed(live, apps, live != null && Native.Valid(live))) break;
+                    if (wait.ShouldLaunch)
+                    {
+                        d.Guard(new[] { item.Desktop });
+                        unconfirmed.Add(item);
+                        foreach (var waiting in Adapters.Launch(item, stop)) yield return waiting;
+                        wait.Launched();
+                    }
+                    yield return true;
+                    stop.ThrowIfCancellationRequested();
+                    apps = Scan();
+                }
+                unconfirmed.Remove(item);
             }
             else if (item.IsFolder)
                 live = Plan.FolderWindow(item, pendingFolders, apps.Where(x => !used.Contains(x.H)));
-            else live = mixed ? MatchMixed(apps) : Plan.Match(item, apps);
+            else if (item.IsWeChat) live = Plan.Match(item, apps);
+            else live = mixed ? MatchMixed(apps) : Plan.Instance(item, Pending(), apps.Where(x => !used.Contains(x.H)),
+                item.Type == "应用" && !item.HasUrls && Plan.Duplicate(item, s.Items));
             bool opened = live == null;
+            if (item.HasFiles)
+            {
+                if (apps.Count(item.Same) > 1 || s.Items.Count(item.Same) > 1)
+                    throw new Exception("同一专业软件有多个窗口，无法确定文件归属");
+                d.Guard(new[] { item.Desktop });
+                designApps[item] = DesignFiles.Connect(item, live, stop);
+            }
             if (opened)
             {
+                if (!item.IsBrowser && !item.IsFolder && item.Type != "Codex" && apps.Any(item.Same))
+                    throw new Exception("已有窗口属于其他条目，请另开独立窗口后重试");
                 if (item.HasUrls && apps.Any(x => item.Same(x) && x.Urls == null))
                     throw new Exception("无法核对已开 " + item.Label + " 的标签页，请检查连接及同名页面");
                 if (apps.Any(x => x.Type == "未识别" && x.Path.StartsWith(item.Type + "（")))
                     throw new Exception("有未识别的同类窗口，已避免重复打开");
                 if (stop.IsCancellationRequested)
                     throw new Exception("已停止");
-                if (!item.CanOpen) throw new Exception("此目标仅支持复用");
+                if (item.Type == "PDF" && Foxit.NeedsSeparateWindow(apps))
+                    throw new Exception("请在独立福昕窗口打开该 PDF 后重试，以免移动其他标签页");
+                if (!item.CanOpen) throw new Exception("请先手动打开对应窗口，再重试");
                 d.Guard(new[] { item.Desktop });
-                visit?.Enter(item.Desktop);
                 if (stop.IsCancellationRequested) throw new Exception("已停止");
                 if (item.IsFolder && waitingFolders.Contains(item.Path))
                     throw new Exception("同一路径的上一次打开尚未确认，请稍后重试");
-                var before = item.IsFolder ? new HashSet<IntPtr>(Native.Order()) : null;
-                foreach (var waiting in Adapters.Launch(item, stop)) yield return waiting;
+                var before = item.IsFolder || item.IsBrowser ? new HashSet<IntPtr>(Native.Order()) : null;
+                if (item.IsBrowser) unconfirmed.Add(item);
+                if (!item.HasFiles)
+                    foreach (var waiting in Adapters.Launch(item, stop)) yield return waiting;
                 if (item.IsFolder) waitingFolders.Add(item.Path);
                 var elapsed = System.Diagnostics.Stopwatch.StartNew();
                 do
@@ -209,33 +273,34 @@ static class Restore
                     if (item.HasUrls)
                     {
                         // 先等浏览器创建新窗口。不要按进程号匹配，多个窗口可以共用一个进程。
-                        if (!now.Any(x => item.Same(x) && !apps.Any(a => a.H == x.H)))
+                        if (!now.Any(x => item.Same(x) && !before.Contains(x.H)))
                             continue;
                         BrowserTabs.Read(now.Where(item.Same), stop);
-                        live = Plan.Match(item, now.Where(x => !apps.Any(a => a.H == x.H)));
+                        live = Plan.Match(item, now.Where(x => !before.Contains(x.H)));
                         if (live == null && elapsed.ElapsedMilliseconds >= 2500)
                             throw new Exception(item.Label + " 已启动，网址未完全匹配，请检查是否加载完成或发生跳转");
                     }
                     else if (item.IsFolder)
                         live = Plan.NewFolder(item, now, before);
-                    else if (mixed)
-                        live = Plan.Match(item, now.Where(x => !apps.Any(a => a.H == x.H)));
+                    else if (item.IsBrowser)
+                        live = Plan.Match(item, now.Where(x => !before.Contains(x.H)));
                     else
                         live = Plan.Match(item, now);
-                } while (live == null && elapsed.ElapsedMilliseconds < 15000);
+                } while (live == null && elapsed.ElapsedMilliseconds < (item.HasFiles ? 45000 : 15000));
 
                 if (live == null)
                     throw new Exception(item.IsWeChat ? WeChat.Failure() :
                         item.IsFolder ? "未检测到独立的新窗口，请检查资源管理器后重试" : "未能确认新窗口，请检查文件或应用");
                 yield return true;
                 var check = Scan();
-                if (mixed)
+                if (mixed || item.HasUrls)
                     BrowserTabs.Read(check.Where(item.Same), stop);
                 var checkedAgain = mixed ? MatchMixed(check) :
-                    item.HasUrls || item.IsFolder ? check.SingleOrDefault(x => x.H == live.H && x.Same(item)) : Plan.Match(item, check);
+                    item.IsBrowser || item.IsFolder ? check.SingleOrDefault(x => x.H == live.H && Plan.SameResource(item, x)) : Plan.Match(item, check);
                 if (checkedAgain == null || checkedAgain.H != live.H || checkedAgain.Pid != live.Pid)
                     throw new Exception("启动后窗口发生变化，请重试");
                 live = checkedAgain;
+                unconfirmed.Remove(item);
             }
 
             if (!used.Add(live.H) || !Native.Valid(live))
@@ -243,6 +308,15 @@ static class Restore
             if (item.IsFolder) waitingFolders.Remove(item.Path);
             if (stop.IsCancellationRequested)
                 throw new Exception("已停止");
+            if (item.HasFiles)
+            {
+                var app = designApps[item];
+                DesignFiles.CheckOwner(item, live, app);
+                DesignFiles.Restore(item, app, stop);
+                scan = null;
+                if (Plan.Match(item, Scan())?.H != live.H || !Native.Valid(live))
+                    throw new Exception("打开文件后主窗口已变化，请重试");
+            }
             if (item.IsWeChat && live.Mode != "最小化" && Previews.WeChatBlank(live) == true)
             {
                 // 旧版可能留下已显示但 Qt 未绘制的外框。先等首帧，再由微信自己重新唤起。
@@ -252,7 +326,6 @@ static class Restore
                 // 已确认过空框后，仅凭一次取图超时不能认定恢复成功。
                 if (live.Mode != "最小化" && Previews.WeChatBlank(live) != false)
                 {
-                    visit?.Enter(item.Desktop);
                     foreach (var waiting in WeChat.Reveal(stop, live)) yield return waiting;
                     for (int attempt = 0; ; attempt++)
                     {
@@ -269,15 +342,32 @@ static class Restore
             if (stop.IsCancellationRequested) throw new Exception("已停止");
             if (item.IsWeChat && (!Native.Visible(live.H) || !Native.WeChatMain(live.H)))
                 throw new Exception(WeChat.Failure());
+            if (item.Type == "PDF" && !string.Equals(Foxit.Current(live), item.Path, StringComparison.OrdinalIgnoreCase))
+                throw new Exception("福昕当前文档已变化，请重试");
             d.Place(live.H, item.Desktop);
             Native.Apply(live, item);
             result.Live[item] = live;
             OfficeWindows.RestorePosition(item, live, stop);
+            if (item.Type == "Codex" && !opened)
+                result.Notices[item] = "Codex 已打开，已复用现有窗口。";
+            if (item.IsOffice)
+            {
+                // 工作表激活和启动末尾的自动布局可能重新展开窗口。只对同一文档纠正一次。
+                yield return true;
+                stop.ThrowIfCancellationRequested();
+                var current = Scan().SingleOrDefault(x => x.H == live.H && x.Pid == live.Pid && item.Same(x));
+                if (current != null && Native.Valid(live))
+                {
+                    if (current.Desktop != item.Desktop) d.Place(live.H, item.Desktop);
+                    if (current.Mode != item.Mode || !Native.Near(current.Normal, live.Expected.Value))
+                        Native.Apply(live, item);
+                }
+            }
             if (item.IsWeChat && item.Mode != "最小化")
                 Native.RefreshWeChat(live);
         }
 
-        Schedule(tasks, launchOnTarget, stop, Recover, (item, error) =>
+        Schedule(tasks, stop, Recover, (item, error) =>
         {
             pendingFolders.Remove(item);
             if (error != null) result.Failed[item] = error;
@@ -329,6 +419,13 @@ static class Restore
                     var actual = verified.FirstOrDefault(x => x.H == v.H && x.Pid == v.Pid && Plan.SameResource(i, x));
                     if (actual == null)
                         throw new Exception(i.HasUrls ? i.Label + " 网址有变化或未连接" : "文件或应用未能确认");
+                    if (i.HasFiles)
+                    {
+                        if (verified.Count(i.Same) != 1) throw new Exception("无法确认文件所属窗口");
+                        if (!designApps.TryGetValue(i, out var app)) app = DesignFiles.Connect(i, actual, stop);
+                        DesignFiles.CheckOwner(i, actual, app);
+                        DesignFiles.Verify(i, app);
+                    }
                     if ((i.WordPage > 0 && actual.WordPage != i.WordPage) ||
                         (i.SheetName != null && actual.SheetName != i.SheetName) ||
                         (i.SlideId > 0 ? actual.SlideId != i.SlideId : i.SlideNumber > 0 && actual.SlideNumber != i.SlideNumber))
