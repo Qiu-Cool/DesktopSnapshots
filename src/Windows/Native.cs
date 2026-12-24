@@ -38,6 +38,8 @@ static class Native
     [DllImport("user32")]
     static extern bool IsHungAppWindow(IntPtr h);
     [DllImport("user32")]
+    internal static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32")]
     static extern IntPtr GetWindow(IntPtr h, int flag);
     [DllImport("user32", CharSet = CharSet.Unicode)]
     static extern int GetWindowLong(IntPtr h, int field);
@@ -108,6 +110,39 @@ static class Native
     }
 
     public static bool Visible(IntPtr h) => IsWindowVisible(h);
+    [DllImport("user32")]
+    static extern bool ShowWindowAsync(IntPtr h, int command);
+
+    // 收到托盘后可能已没有虚拟桌面归属。仅认同一次运行中保存的原窗，不按标题猜测。
+    internal static Item HiddenHarness(Item saved)
+    {
+        if (!saved.IsHarness || string.IsNullOrEmpty(saved.WindowToken)) return null;
+        foreach (var h in Order())
+        {
+            if (Visible(h) || Class(h) != "Chrome_WidgetWin_1" || GetWindow(h, 4) != IntPtr.Zero ||
+                (GetWindowLong(h, -20) & 0x88) != 0 || !IsWindowEnabled(h)) continue;
+            var candidate = new Item { H = h, Pid = Pid(h), Type = "应用" };
+            if (candidate.Pid <= 0 || !Valid(candidate)) continue;
+            try
+            {
+                using var process = Process.GetProcessById(candidate.Pid);
+                candidate.Path = process.ProcessName;
+                if (!saved.Same(candidate)) continue;
+                Adapters.RememberWindow(candidate, process);
+                if (candidate.WindowToken == saved.WindowToken) return candidate;
+            }
+            catch (Exception e) when (e is ArgumentException || e is InvalidOperationException ||
+                e is System.ComponentModel.Win32Exception) { /* 枚举中窗口可能退出。 */ }
+        }
+        return null;
+    }
+
+    internal static bool RevealHarness(Item saved, Item hidden, System.Threading.CancellationToken stop)
+    {
+        if (stop.IsCancellationRequested || HiddenHarness(saved)?.H != hidden.H || !Valid(hidden)) return false;
+        return !stop.IsCancellationRequested && ShowWindowAsync(hidden.H, 4); // SW_SHOWNOACTIVATE
+    }
+
     public static int Pid(IntPtr h)
     {
         GetWindowThreadProcessId(h, out var pid);
@@ -188,7 +223,7 @@ static class Native
                 using var process = Process.GetProcessById(pid);
                 string exe = process.ProcessName;
                 if (!Adapters.Resolve(item, exe, Class(h), readPosition)) continue;
-                if (Plan.Selectable(item) && !item.IsWeChat)
+                if ((Plan.Selectable(item) || item.WordRecoveryName != null) && !item.IsWeChat)
                     Adapters.RememberWindow(item, process);
                 list.Add(item);
             }

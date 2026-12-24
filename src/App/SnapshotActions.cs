@@ -76,18 +76,20 @@ sealed partial class MainView
 
     Button undo;
     DockPanel snapshotCommands;
-    Snapshot beforeRemoval;
-    bool savingRows, closeAfterSave;
+    Snapshot beforeEdit;
+    bool savingRows, closeAfterSave, closed;
     readonly Queue<Action> rowWrites = new();
 
-    async void LoadRemovalBackup(Snapshot snapshot)
+    internal Task EditBackupLoaded { get; private set; } = Task.CompletedTask;
+
+    async Task LoadEditBackup(Snapshot snapshot)
     {
         Snapshot previous;
         try
         {
             previous = await Task.Run(() =>
             {
-                var old = store.RemovalBackup(snapshot);
+                var old = store.EditBackup(snapshot);
                 if (old == null) return null;
                 // 重开后也在按钮出现前准备好截图，点击时无需解析大图。
                 foreach (var p in old.Images)
@@ -99,12 +101,22 @@ sealed partial class MainView
                     catch { /* 损坏的缩略图不阻止还原。 */ }
                 }
                 return old;
-            });
+            }).ConfigureAwait(false);
         }
         catch { return; } // 备份损坏不影响当前记录。
-        if (current != snapshot || previous == null) return;
-        beforeRemoval = previous;
-        undo.Visibility = Visibility.Visible;
+        if (previous == null) return;
+        // 冷启动时构造主窗早于 Application.Run，不能依赖 await 自动回到界面线程。
+        // 恢复会重绘按钮，在主窗线程上核对选中项并更新最新的按钮。
+        try
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (closed || current != snapshot) return;
+                beforeEdit = previous;
+                undo.Visibility = Visibility.Visible;
+            }).Task.ConfigureAwait(false);
+        }
+        catch (TaskCanceledException) { /* 主窗线程已退出。 */ }
     }
 
     // 每步生成新的列表，工作线程只读旧版本。即使上一步还在写，也可立即撤销或继续移除。
@@ -114,14 +126,14 @@ sealed partial class MainView
         if (remove != null)
         {
             current = snapshot.Without(remove);
-            beforeRemoval = snapshot;
+            beforeEdit = snapshot;
             rowWrites.Enqueue(() => store.RemoveWindow(snapshot, remove));
         }
         else
         {
-            current = snapshot.RestoreItems(beforeRemoval);
-            beforeRemoval = null;
-            rowWrites.Enqueue(() => store.UndoRemoval(snapshot));
+            current = snapshot.RestoreItems(beforeEdit);
+            beforeEdit = null;
+            rowWrites.Enqueue(() => store.UndoEdit(snapshot));
         }
         current.Revision++;
         selectedInfo.Text = current.Info;

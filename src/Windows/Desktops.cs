@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Win32;
 
 sealed class Desktops
@@ -270,15 +271,49 @@ sealed class Desktops
     }
 
     public Guid Of(IntPtr h) => pub.DesktopOf(h);
-    public void Place(IntPtr h, Guid target)
+    // 外壳可能先接受移动请求，随后才更新窗口归属。先等回读，再决定是否重新提交。
+    internal static void ConfirmMove(Guid target, Func<Guid> read, Action moveOnce,
+        Func<bool> stillSame, CancellationToken stop, Action<int> wait)
     {
-        Guard(new[] { target });
-        if (Of(h) == target) return;
-        if (LocalOnly) throw new Exception("兼容模式无法跨桌面移动窗口");
-        viewOf(h, out var v);
-        if (v == IntPtr.Zero) throw new Exception("无法获取窗口");
-        try { move(v, target); }
-        finally { Marshal.Release(v); }
-        if (Of(h) != target) throw new Exception("桌面归属校验失败");
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            stop.ThrowIfCancellationRequested();
+            var current = read();
+            if (current == target) return;
+            if (!Ordinary(current)) throw new Exception("窗口不属于可移动的虚拟桌面");
+            if (attempt > 0 && !stillSame()) throw new Exception("窗口或内容已变化，已停止移动");
+            stop.ThrowIfCancellationRequested();
+            try { moveOnce(); }
+            catch (COMException) when (attempt == 0) { /* 重新核验后再试一次。 */ }
+            foreach (int delay in new[] { 0, 80, 160, 240 })
+            {
+                if (delay > 0) wait(delay);
+                stop.ThrowIfCancellationRequested();
+                if (read() == target) return;
+            }
+        }
+        throw new Exception("窗口未能留在目标桌面，请检查应用弹窗后重试");
+    }
+
+    public void Place(Item live, Guid target, Func<bool> stillSame, CancellationToken stop)
+    {
+        Guid Read()
+        {
+            Guard(new[] { target });
+            if (!Native.Valid(live)) throw new Exception("目标窗口已变化或无响应");
+            if (live.Type == "Word" && !Native.IsWindowEnabled(live.H)) throw new Exception(OfficeWait.WordPrompt);
+            return Of(live.H);
+        }
+        ConfirmMove(target, Read, () =>
+        {
+            if (LocalOnly) throw new Exception("兼容模式无法跨桌面移动窗口");
+            var current = Read();
+            if (current == target) return;
+            if (!Ids.Contains(current)) throw new Exception("窗口所在桌面已变化");
+            viewOf(live.H, out var v);
+            if (v == IntPtr.Zero) throw new Exception("无法获取窗口");
+            try { move(v, target); }
+            finally { Marshal.Release(v); }
+        }, stillSame, stop, ms => stop.WaitHandle.WaitOne(ms));
     }
 }

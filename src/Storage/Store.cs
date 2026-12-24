@@ -155,19 +155,27 @@ sealed partial class Store
         WriteSnapshot(saved.Without(saved.Items[index]), false, backup: true);
     }
 
-    public Snapshot RemovalBackup(Snapshot current)
-    {
-        if (current.RemovalRevision <= 0 || !HasBackup(current.Id)) return null;
-        var old = Read(current.Id, true);
-        return old.Revision == current.RemovalRevision && old.Saved == current.Saved &&
-            old.Items.Count == current.Items.Count + 1 ? old : null;
-    }
-
-    public void UndoRemoval(Snapshot current)
+    public void AddWindows(Snapshot current, List<Item> selected, int number, Guid liveDesktop)
     {
         using var gate = Lock();
         var saved = CheckCurrent(current);
-        var old = RemovalBackup(saved) ?? throw new Exception("移除前的记录已变化或不可用。");
+        WriteSnapshot(saved.AppendWindows(selected, number, liveDesktop), false, backup: true);
+    }
+
+    public Snapshot EditBackup(Snapshot current)
+    {
+        if (current.EditRevision <= 0 || !HasBackup(current.Id)) return null;
+        var old = Read(current.Id, true);
+        int delta = current.Items.Count - old.Items.Count;
+        return old.Revision == current.EditRevision && old.Saved == current.Saved &&
+            (current.AddedCount > 0 ? delta == current.AddedCount : delta == -1) ? old : null;
+    }
+
+    public void UndoEdit(Snapshot current)
+    {
+        using var gate = Lock();
+        var saved = CheckCurrent(current);
+        var old = EditBackup(saved) ?? throw new Exception("编辑前的记录已变化或不可用。");
         WriteSnapshot(saved.RestoreItems(old), false);
     }
 
@@ -205,7 +213,7 @@ sealed partial class Store
         }
         paths.TryGetValue(s.Id, out var original);
         var path = original == null || rename || capture ? NamedFile(s.Name, original) : original;
-        if (capture) { s.Saved = DateTime.Now; s.RemovalRevision = 0; }
+        if (capture) { s.Saved = DateTime.Now; s.EditRevision = s.AddedCount = 0; }
         s.Revision++;
         using var m = new MemoryStream();
         var json = new DataContractJsonSerializer(typeof(Snapshot));

@@ -92,7 +92,7 @@ static class MoveCheck
                         Verify();
                         if (child.HasExited || child.Id != Native.Pid(h))
                             throw new Exception("测试窗口已退出。");
-                        d.Place(h, dest);
+                        d.Place(new Item { H = h, Pid = child.Id }, dest, () => !child.HasExited && Native.Pid(h) == child.Id, default);
                         Thread.Sleep(250);
                         Verify();
                         if (d.Of(h) != dest)

@@ -9,10 +9,18 @@ sealed class OfficeWait
     readonly Item saved;
     readonly System.Diagnostics.Stopwatch elapsed = System.Diagnostics.Stopwatch.StartNew();
     Item previous;
+    readonly bool singleTarget;
     bool launched, seenDocument;
+    int blockedScans;
     public bool ShouldLaunch { get; private set; }
+    public bool WaitingForWord { get; private set; }
+    internal const string WordPrompt = "请先在 Word 中处理“文档恢复”或其他对话框，再只重试未完成项";
 
-    public OfficeWait(Item saved) => this.saved = saved;
+    public OfficeWait(Item saved, bool singleTarget = true)
+    {
+        this.saved = saved;
+        this.singleTarget = singleTarget;
+    }
 
     public void Launched()
     {
@@ -20,16 +28,42 @@ sealed class OfficeWait
         elapsed.Restart();
     }
 
+    public Item Match(IEnumerable<Item> pending, List<Item> apps, HashSet<IntPtr> used)
+    {
+        var available = apps.Where(x => !used.Contains(x.H) && saved.Same(x)).ToList();
+        if (saved.Type == "Word" && apps.Count(saved.Same) > 1)
+        {
+            if (singleTarget && available.Count > 0) return WordRecovery.Anchor(saved, available);
+            var original = available.SingleOrDefault(x => !string.IsNullOrEmpty(saved.WindowToken) &&
+                x.WindowToken == saved.WindowToken);
+            if (original != null) return original;
+            throw new Exception("同一 Word 文件有多个快照位置，请先确认各扇窗口的归属后重试");
+        }
+        var live = Plan.Instance(saved, pending, available);
+        if (live == null && apps.Any(saved.Same))
+            throw new Exception("文档窗口已分配给其他条目，请先为文件另开窗口");
+        return live;
+    }
+
     public bool Confirmed(Item live, IEnumerable<Item> windows, bool responding, long? milliseconds = null)
     {
         if (live != null && !saved.Same(live)) throw new Exception("文档路径不匹配");
-        bool unknown = windows.Any(x => x.Type == "未识别" && x.Path.StartsWith(saved.Type + "（", StringComparison.Ordinal));
+        bool word = saved.Type == "Word";
+        bool unknown = windows.Any(x => x.Type == "未识别" && x.Path.StartsWith(saved.Type + "（", StringComparison.Ordinal) &&
+            !(word && WordRecovery.Named(saved, x) && !x.WordBlocked));
+        var blocked = word && live == null ? windows.FirstOrDefault(x => x.WordBlocked) : null;
+        blockedScans = blocked == null ? 0 : blockedScans + 1;
+        if (blockedScans >= 3)
+            throw new Exception($"桌面 {blocked.Number} 的 Word 正在等待操作。请处理对话框后点击“只重试未完成项”");
+        WaitingForWord = word && (live == null && unknown || live != null && !responding);
         seenDocument |= live != null;
         ShouldLaunch = !launched && !seenDocument && !unknown;
         if (live != null && responding && previous?.H == live.H && previous.Pid == live.Pid) return true;
         previous = responding ? live : null;
         if ((milliseconds ?? elapsed.ElapsedMilliseconds) < 45000) return false;
         string app = saved.Type == "PPT" ? "PowerPoint" : saved.Type;
+        if (saved.Type == "Word" && (unknown || seenDocument))
+            throw new Exception((unknown ? "读不到文件路径。" : "原文件窗口尚未稳定。") + WordPrompt);
         if (seenDocument)
             throw new Exception("已找到文档，但窗口尚未稳定，请等加载完成后重试");
         if (unknown)
@@ -187,6 +221,7 @@ static class OfficeWindows
         while (Native.Valid(live))
         {
             stop.ThrowIfCancellationRequested();
+            if (saved.Type == "Word" && !Native.IsWindowEnabled(live.H)) throw new Exception(OfficeWait.WordPrompt);
             bool done = false;
             try
             {

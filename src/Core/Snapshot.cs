@@ -45,10 +45,14 @@ class Item
     [DataMember(EmitDefaultValue = false)]
     public string Thumbnail, WindowToken;
     public bool IsYoudao => Type == "应用" && Path == "有道云笔记";
+    public bool IsHarness => Type == "应用" && string.Equals(Path, "DeepSeek Harness", StringComparison.OrdinalIgnoreCase);
     public bool IsFolder => Type == "文件夹";
     public bool IsOffice => Type == "PPT" || Type == "Excel" || Type == "Word";
     public bool IsCockpit => Type == "应用" && string.Equals(Path, "cockpit-tools", StringComparison.OrdinalIgnoreCase);
-    public string WebNotice;
+    public string WebNotice, PickerTitle;
+    // 仅本轮扫描，保留 Word 恢复窗口的关联信息，不作为启动路径。
+    public string WordRecoveryName;
+    public bool WordBlocked;
     public bool UnsupportedChild => Type == "应用" && string.Equals(Path, "WeChatAppEx", StringComparison.OrdinalIgnoreCase);
     public string BrowserSummary => HasUrls ? Urls.Length + " 个网址" : "仅窗口无网址";
     public string Hint => IsDesign ? (HasFiles ? Files.Length + " 个文件" : "仅窗口，需手动打开") +
@@ -63,6 +67,15 @@ class Item
     public bool Same(Item b) => (IsWeChat && b.IsWeChat) || string.Equals(Key, b.Key, StringComparison.OrdinalIgnoreCase);
     public bool CanOpen => HasFiles || Type == "PDF" || IsYoudao || IsCockpit || IsWeChat || IsBrowser || IsFolder || Type == "Word" || Type == "Excel" || Type == "PPT" || Type == "Codex";
     public string Detail => "桌面 " + Number + "    " + Type + "    " + Path + (Hint.Length == 0 ? "" : " · " + Hint);
+
+    public Item OnDesktop(int number, Guid desktop, int z)
+    {
+        var copy = (Item)MemberwiseClone();
+        copy.Number = number;
+        copy.Desktop = desktop;
+        copy.Z = z;
+        return copy;
+    }
 }
 
 [DataContract]
@@ -95,9 +108,11 @@ class Snapshot
     public int Version = 1, Revision;
     [DataMember(EmitDefaultValue = false)]
     public int DesktopCount;
-    // 仅右键移除记录对应备份的版本。改名保留，覆盖和还原清空。
+    // 沿用旧字段名，旧移除记录的新增行数默认为零。
+    [DataMember(Name = "RemovalRevision", EmitDefaultValue = false)]
+    public int EditRevision;
     [DataMember(EmitDefaultValue = false)]
-    public int RemovalRevision;
+    public int AddedCount;
     [DataMember]
     public string Name;
     [DataMember]
@@ -117,7 +132,39 @@ class Snapshot
             throw new Exception("快照至少保留一个窗口，请检查所选条目。");
         if (!next.Items.Any(i => i.Desktop == target.Desktop))
             next.Images = Images.Where(p => p.Desktop != target.Desktop).ToList();
-        next.RemovalRevision = Revision;
+        next.EditRevision = Revision;
+        next.AddedCount = 0;
+        return next;
+    }
+
+    public Item Recorded(Item live) => Items.FirstOrDefault(i => i.Same(live) &&
+        (live.IsWeChat || !string.IsNullOrEmpty(live.WindowToken) && live.WindowToken == i.WindowToken));
+
+    public Snapshot AppendWindows(List<Item> selected, int number, Guid liveDesktop)
+    {
+        if (selected.Count == 0 || selected.Count + Items.Count > 512)
+            throw new Exception("请至少选择一个窗口，每份快照最多保存 512 个窗口。");
+        int required = Restore.Required(this);
+        if (number < 1 || number > required && !Desktops.Ordinary(liveDesktop))
+            throw new Exception("目标桌面已变化，请重新检测。");
+        // 桌面重排过时，当前编号对应的标识可能已经被旧快照的其他组占用。
+        var group = Items.Where(i => i.Number == number).ToList();
+        Guid id = group.FirstOrDefault()?.Desktop ?? liveDesktop;
+        if (group.Count == 0 && (!Desktops.Ordinary(id) || Items.Any(i => i.Desktop == id)))
+            id = Guid.NewGuid();
+        var next = (Snapshot)MemberwiseClone();
+        next.Items = Items.ToList();
+        int z = group.Select(i => i.Z).DefaultIfEmpty(-1).Max();
+        foreach (var item in selected.OrderBy(i => i.Z))
+        {
+            if (!Plan.Selectable(item) || next.Recorded(item) != null)
+                throw new Exception(item.Label + " 无法添加或已在快照中，请重新检测。");
+            next.Items.Add(item.OnDesktop(number, id, checked(++z)));
+        }
+        next.DesktopCount = Math.Max(DesktopCount, number);
+        next.EditRevision = Revision;
+        next.AddedCount = selected.Count;
+        next.Validate();
         return next;
     }
 
@@ -126,7 +173,9 @@ class Snapshot
         var next = (Snapshot)MemberwiseClone();
         next.Items = previous.Items;
         next.Images = previous.Images;
-        next.RemovalRevision = 0;
+        next.DesktopCount = previous.DesktopCount;
+        next.EditRevision = 0;
+        next.AddedCount = 0;
         return next;
     }
 

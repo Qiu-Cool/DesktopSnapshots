@@ -87,6 +87,7 @@ static class RecoveryCheck
         check(skipped.Notices[first].Contains("多个窗口") && skipped.Notices[second].Contains("已分配") &&
             skipped.Failed.Count == 0 && !skipped.Issues().Any(), "Codex 已开跳过只提示");
         CheckOfficeWait(check);
+        CheckWordRecovery(a, b, check);
         var cockpit = new Item { Type = "应用", Path = "cockpit-tools" };
         check(cockpit.CanOpen && Path.GetFileName(Adapters.Installed(cockpit)) == "cockpit-tools.exe", "固定入口");
         CheckFolders(a, b, check);
@@ -99,6 +100,89 @@ static class RecoveryCheck
         check(!OfficeWindows.Navigate(missing, excel), "隐藏工作表不强行显示");
         check(new Item { Type = "Word" }.Position == null && new Item { Type = "Excel" }.Position == null,
             "旧记录不定位页表");
+    }
+
+    static void CheckWordRecovery(Guid a, Guid b, Action<bool, string> check)
+    {
+        var saved = new Item { Type = "Word", Path = @"D:\项目\原稿.docx", Desktop = b, Mode = "最大化" };
+        Item Window(int h, Guid desktop) => new() { Type = "Word", Path = saved.Path, Desktop = desktop,
+            Mode = "普通", H = (IntPtr)h, Pid = 5, WindowToken = "窗口" + h };
+        var original = Window(1, a);
+        var copy = Window(2, b);
+        var both = new List<Item> { copy, original };
+        var wait = new OfficeWait(saved);
+        Item Match() => wait.Match(new[] { saved }, both, new HashSet<IntPtr>());
+        var targets = new List<Item> { saved };
+        var anchor = Match();
+        check(anchor == original && !wait.Confirmed(anchor, both, true, 0) && !wait.ShouldLaunch &&
+            wait.Confirmed(Match(), both, true, 320) && !wait.WaitingForWord, "同路径双窗确认后一起归位，不等待选择");
+        both.Reverse();
+        check(Match() == anchor && !WordRecovery.CanNavigate(saved, anchor, both) &&
+            WordRecovery.Companions(saved, anchor, both, targets).Single() == copy, "双窗逆序仍沿用同一主窗，歧义不跳页");
+        check(!WordRecovery.Companions(saved, anchor, both, new List<Item> { saved, saved }).Any(), "多目标不合并");
+        saved.WindowToken = copy.WindowToken;
+        check(Match() == copy && WordRecovery.CanNavigate(saved, copy, both), "原窗摘要优先");
+        saved.WindowToken = null;
+        copy.WordRecoveryName = WordRecovery.RecoveryName(saved.Path, "原稿.docx [已恢复] - Word");
+        check(Match() == original && WordRecovery.CanNavigate(saved, original, both) &&
+            !WordRecovery.CanNavigate(saved, copy, both), "同路径带恢复标记的窗口不跳页");
+        copy.WordRecoveryName = null;
+        both.Reverse();
+        var modal = new Item { Type = "未识别", Path = "Word（被阻塞）", WordBlocked = true, Number = 1 };
+        var blocked = new OfficeWait(saved);
+        bool warned = false;
+        for (int n = 0; n < 3; n++)
+        {
+            try { blocked.Confirmed(null, new[] { modal }, false, n * 320); }
+            catch (Exception e) { warned = e.Message.Contains("桌面 1") && e.Message.Contains("重试"); }
+        }
+        check(warned && !blocked.ShouldLaunch, "模态框及时提示实际桌面和重试入口");
+        var temp = new Item { Type = "未识别", Path = "Word（临时文件）", H = (IntPtr)4, Pid = original.Pid };
+        var pair = new List<Item> { original, temp };
+        foreach (var name in new[] { @"D:\临时\原稿.asd", @"D:\临时\AutoRecovery save of 原稿.docx.asd",
+            @"D:\临时\自动恢复保存的 原稿.asd" })
+        {
+            temp.WordRecoveryName = WordRecovery.RecoveryName(name, null);
+            check(WordRecovery.Companions(saved, original, pair, targets).Single() == temp, "自动恢复临时窗口 " + name);
+        }
+        var waitWithCopy = new OfficeWait(saved);
+        check(!waitWithCopy.Confirmed(null, new[] { temp }, false) && waitWithCopy.ShouldLaunch,
+            "只有已识别的自动恢复临时文件时仍可打开原件");
+        temp.Pid++;
+        check(!WordRecovery.Companions(saved, original, pair, targets).Any(), "不同进程的临时窗不动");
+        temp.Pid--;
+        temp.WordRecoveryName = WordRecovery.RecoveryName(null, "原稿二 [Recovered] - Word");
+        check(!WordRecovery.Companions(saved, original, pair, targets).Any(), "恢复标记也不模糊匹配");
+        temp.WordRecoveryName = WordRecovery.RecoveryName(null, "原稿 [Recovered] - Word");
+        temp.Type = "Word";
+        temp.Path = Path.Combine(Path.GetTempPath(), "自动恢复", "原稿.docx");
+        check(WordRecovery.Companions(saved, original, pair, targets).Single() == temp,
+            "临时目录内带明确恢复标记的 docx");
+        check(!WordRecovery.Companions(saved, original, pair, new List<Item> { saved, temp }).Any(),
+            "另有目标位置的临时文件不合并");
+        temp.Path = @"D:\资料\原稿.docx";
+        check(!WordRecovery.Companions(saved, original, pair, targets).Any(), "普通目录同名文档不靠标题合并");
+        temp.Type = "未识别";
+        temp.Path = "Word（临时文件）";
+        pair.Add(new Item { Type = "Word", Path = @"D:\其他\原稿.docx" });
+        check(!WordRecovery.Companions(saved, original, pair, targets).Any(), "同名异路径存在时不猜临时窗口归属");
+        wait = new OfficeWait(saved);
+        copy.Path = @"D:\备份\原稿.docx";
+        check(!WordRecovery.Companions(saved, original, both, targets).Any(), "不移动同名的普通文件");
+        check(Match() == original && !wait.Confirmed(original, both, false, 300) && !wait.ShouldLaunch &&
+            wait.WaitingForWord && !wait.Confirmed(Match(), both, true, 600) && !wait.WaitingForWord,
+            "异路径备份不参与，弹窗阻塞期间不确认");
+        both[1] = Window(3, a);
+        check(!wait.Confirmed(Match(), both, true, 900) && wait.Confirmed(Match(), both, true, 1200) &&
+            !wait.ShouldLaunch, "原件换窗后重新连续确认");
+        check(Restore.VerifiedWindow(saved, original, both) == null &&
+            Restore.Drifted(saved, both[1], both[1]), "旧句柄不可纠偏，识别启动后落错桌面");
+        both[1].Desktop = b;
+        check(Restore.Drifted(saved, both[1], both[1]), "桌面正确但窗口状态回弹");
+        both[1].Mode = saved.Mode;
+        check(!Restore.Drifted(saved, both[1], both[1]), "已归位不重复调整");
+        both[1].Path = copy.Path;
+        check(Restore.VerifiedWindow(saved, both[1], both) == null, "同句柄文件变化不调整");
     }
 
     static void CheckOfficeWait(Action<bool, string> check)

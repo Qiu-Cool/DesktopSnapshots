@@ -169,5 +169,6 @@ static class VisualCheck
         }
 
         view.Close();
+        StartupCheck.ColdEdit(store, s);
     }
 }

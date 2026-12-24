@@ -112,7 +112,7 @@ sealed partial class MainView : Window
     public MainView(Store data)
     {
         store = data;
-        Title = "桌面快照 v0.25";
+        Title = "桌面快照 v0.29";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Width = Math.Min(1100, SystemParameters.WorkArea.Width);
         Height = Math.Min(770, SystemParameters.WorkArea.Height);
@@ -181,6 +181,7 @@ sealed partial class MainView : Window
                 progress.Text = "正在结束当前操作，请稍后关闭。";
             }
         };
+        Closed += (_, _) => closed = true;
         Refresh(store.Settings.Startup);
     }
 
@@ -192,7 +193,7 @@ sealed partial class MainView : Window
     {
         var all = snapshots.OrderByDescending(s => s.Saved).ToList();
         current = all.FirstOrDefault(s => s.Id == select) ?? all.FirstOrDefault();
-        beforeRemoval = null;
+        beforeEdit = null;
         BindStartup(all);
         nav.Children.Clear();
         selectedName = null;
@@ -218,7 +219,7 @@ sealed partial class MainView : Window
         }
 
         Draw();
-        if (current?.RemovalRevision > 0) LoadRemovalBackup(current);
+        EditBackupLoaded = current?.EditRevision > 0 ? LoadEditBackup(current) : Task.CompletedTask;
     }
 
     // 同一份快照反复编辑时复用已解码的截图和图标。切换快照后随原始数据回收。
@@ -283,6 +284,16 @@ sealed partial class MainView : Window
         }
         if (!menu)
         {
+            if (editing && !string.IsNullOrWhiteSpace(i.PickerTitle) && i.PickerTitle != i.Label)
+            {
+                var caption = Text(i.PickerTitle, 12, "#526B70");
+                caption.MaxWidth = 260;
+                caption.TextWrapping = TextWrapping.NoWrap;
+                caption.TextTrimming = TextTrimming.CharacterEllipsis;
+                caption.Margin = new Thickness(0, 0, 8, 0);
+                caption.ToolTip = i.PickerTitle;
+                parts.Children.Add(caption);
+            }
             Tag(i.Position);
             if (i.Type == "应用" && (editing || !i.IsWeChat)) Tag(i.Hint);
             if (i.HasUrls)
@@ -361,11 +372,12 @@ sealed partial class MainView : Window
         title.Children.Add(EditableTitle(current));
         title.Children.Add(Space(Text("保存于 " + current.Saved.ToString("yyyy-MM-dd  HH:mm"), 13, "#60767C"), 5));
         undo = Btn("还原上一版");
-        undo.Visibility = beforeRemoval == null ? Visibility.Collapsed : Visibility.Visible;
-        undo.ToolTip = "撤销最近一次移除，当前窗口保持不变";
+        undo.Visibility = beforeEdit == null ? Visibility.Collapsed : Visibility.Visible;
+        undo.ToolTip = current.AddedCount > 0 ? $"撤销最近添加的 {current.AddedCount} 个窗口，当前窗口保持不变" :
+            "撤销最近一次移除，当前窗口保持不变";
         undo.Click += (_, _) =>
         {
-            if (!busy && beforeRemoval != null) ChangeRows(current, null);
+            if (!busy && beforeEdit != null) ChangeRows(current, null);
         };
         var delete = Btn("删除");
         delete.Foreground = Ink("#AB342D");
@@ -391,8 +403,16 @@ sealed partial class MainView : Window
                 Margin = new Thickness(5, 4, 5, 12)
             };
             var p = current.Images.FirstOrDefault(x => x.Desktop == group.Key);
-            var heading = Text("桌面 " + group.First().Number, 15, "#1C3B40", true);
-            col.Children.Add(Space(heading, 0, 8));
+            int number = group.First().Number;
+            var heading = Text("桌面 " + number, 15, "#1C3B40", true);
+            var append = Btn("＋ 添加窗口");
+            append.FontSize = 13;
+            append.Padding = new Thickness(10, 4, 10, 4);
+            append.Foreground = Ink("#096B61");
+            append.IsEnabled = Desktops.Supported();
+            append.ToolTip = $"从已打开的窗口中选择，恢复到桌面 {number}，也可改选其他桌面";
+            append.Click += async (_, _) => await Edit(current, targetNumber: number);
+            col.Children.Add(Space(Bar(heading, append), 0, 8));
             UIElement image = Text(p == null ? "未保存截图" : "无可用画面", 13, "#59737B");
             if (p?.Image != null)
             {
@@ -552,15 +572,17 @@ sealed partial class MainView : Window
         return (items, d.LocalOnly, d.LocalOnly ? 0 : d.Ids.Length);
     }
 
-    internal static Dictionary<Item, CheckBox> RefreshChoices(IEnumerable<Item> items, Dictionary<Item, CheckBox> previous)
+    internal static Dictionary<Item, CheckBox> RefreshChoices(IEnumerable<Item> items, Dictionary<Item, CheckBox> previous,
+        Snapshot appendTo = null)
     {
         var selected = new Dictionary<Item, CheckBox>();
         foreach (var item in items)
         {
             var box = Choice(item);
-            if (box.IsEnabled && previous.Any(p => p.Value.IsEnabled && p.Value.IsChecked == false &&
-                p.Key.H == item.H && p.Key.Pid == item.Pid && p.Key.WindowToken == item.WindowToken && p.Key.Same(item)))
-                box.IsChecked = false;
+            var prior = previous.FirstOrDefault(p => p.Value.IsEnabled && p.Key.H == item.H &&
+                p.Key.Pid == item.Pid && p.Key.WindowToken == item.WindowToken && p.Key.Same(item)).Value;
+            if (appendTo?.Recorded(item) != null) box.IsEnabled = false;
+            box.IsChecked = box.IsEnabled && (prior?.IsChecked ?? (appendTo == null));
             selected.Add(item, box);
         }
         return selected;
@@ -568,10 +590,12 @@ sealed partial class MainView : Window
 
     internal async Task Edit(Snapshot original,
         Func<Snapshot, (List<Item> items, bool local, int count)> scan = null,
-        Action<IEnumerable<Item>, CancellationToken> readTabs = null)
+        Action<IEnumerable<Item>, CancellationToken> readTabs = null, int? targetNumber = null,
+        Func<(List<Item> items, Guid[] ids)> rescan = null)
     {
-        if (busy)
+        if (busy || savingRows)
             return;
+        bool adding = targetNumber.HasValue;
         BeginWork("正在读取各桌面的窗口…");
         try
         {
@@ -579,7 +603,7 @@ sealed partial class MainView : Window
             var dialog = new Window
             {
                 Owner = this,
-                Title = original == null ? "新建快照" : "覆盖快照",
+                Title = adding ? "添加窗口到「" + original.Name + "」" : original == null ? "新建快照" : "覆盖快照",
                 Width = 630,
                 Height = Math.Min(670, SystemParameters.WorkArea.Height),
                 MinHeight = 390,
@@ -606,8 +630,6 @@ sealed partial class MainView : Window
                     name.Focus();
                     name.SelectAll();
                 };
-            Dock(panel, Space(Text("快照名称", 14, "#244549", true), 0, 6), System.Windows.Controls.Dock.Top);
-            Dock(panel, Space(name, 0, 10), System.Windows.Controls.Dock.Top);
             // 旧版只有开关。原来开启截图的记录采用整屏，仍显示采集范围并允许更改。
             var capture = new ComboBox
             {
@@ -617,7 +639,19 @@ sealed partial class MainView : Window
                     original.Images.Any(p => p.Full || p.Note?.StartsWith("窗口截图") == true) ? 0 : 1,
                 FontSize = 13, Padding = new Thickness(6)
             };
-            Dock(panel, Space(capture, 3, 4), System.Windows.Controls.Dock.Top);
+            var target = new ComboBox { FontSize = 14, Padding = new Thickness(8, 5, 8, 5),
+                SelectedValuePath = "Tag", MinWidth = 140 };
+            if (adding)
+            {
+                Dock(panel, Space(Bar(Text("恢复到哪个虚拟桌面", 15, "#244549", true), target), 0, 6), System.Windows.Controls.Dock.Top);
+                Dock(panel, Space(Text("勾选下方已打开的窗口。添加时不移动窗口，也不更新原截图。", 13, "#526B70"), 0, 10), System.Windows.Controls.Dock.Top);
+            }
+            else
+            {
+                Dock(panel, Space(Text("快照名称", 14, "#244549", true), 0, 6), System.Windows.Controls.Dock.Top);
+                Dock(panel, Space(name, 0, 10), System.Windows.Controls.Dock.Top);
+                Dock(panel, Space(capture, 3, 4), System.Windows.Controls.Dock.Top);
+            }
             var setup = new WrapPanel();
             var retry = Btn("重新检测");
             Dock(panel, setup, System.Windows.Controls.Dock.Top);
@@ -626,7 +660,7 @@ sealed partial class MainView : Window
             Dock(panel, Space(Bar(selection, retry), 4, 4), System.Windows.Controls.Dock.Top);
             var rows = new StackPanel();
             var notice = Text("", 12, "#6A5952");
-            var save = Btn(original == null ? "保存快照" : "核对并覆盖", true);
+            var save = Btn(adding ? "确认添加" : original == null ? "保存快照" : "核对并覆盖", true);
             save.IsDefault = true;
             var back = Btn("取消");
             back.Click += (a, b) => dialog.Close();
@@ -659,24 +693,48 @@ sealed partial class MainView : Window
                 notice.Text = "正在检测各桌面…";
                 try
                 {
-                    var (choices, localOnly, desktopCount) = await Worker.Run(() => (scan ?? ScanWorkspace)(original));
+                    var (choices, localOnly, desktopCount) = await Worker.Run(() =>
+                    {
+                        var result = (scan ?? ScanWorkspace)(original);
+                        if (adding && scan == null)
+                            foreach (var i in result.items.Where(i => i.Type == "应用" || i.Type == "Codex"))
+                                i.PickerTitle = Native.Title(i.H);
+                        return result;
+                    });
                     if (token.IsCancellationRequested) return;
                     snap.DesktopCount = desktopCount;
                     int mode = capture.SelectedIndex;
                     capture.ItemsSource = CaptureModes(localOnly);
                     capture.SelectedIndex = mode;
-                    selected = RefreshChoices(choices, selected);
+                    if (adding)
+                    {
+                        int desired = target.SelectedValue as int? ?? targetNumber.Value;
+                        target.Items.Clear();
+                        int bound = Math.Max(desktopCount, Math.Min(64, Restore.Required(original)));
+                        var numbers = original.Items.Select(i => i.Number);
+                        if (!localOnly) numbers = numbers.Concat(Enumerable.Range(1, bound));
+                        foreach (int n in numbers.Distinct().OrderBy(n => n))
+                            target.Items.Add(new ComboBoxItem { Tag = n, Content = "桌面 " + n });
+                        target.SelectedValue = desired;
+                    }
+                    selected = RefreshChoices(choices, selected, adding ? original : null);
                     foreach (var g in choices.GroupBy(i => i.Number).OrderBy(g => g.Key))
                     {
-                        rows.Children.Add(Space(Text(localOnly ? "兼容模式 · 仅当前桌面" : "桌面 " + g.Key, 15, "#096B61", true), 10, 4));
-                        foreach (var i in g) rows.Children.Add(selected[i]);
+                        rows.Children.Add(Space(Text(localOnly ? "兼容模式 · 仅当前桌面" :
+                            (adding ? "来自桌面 " : "桌面 ") + g.Key, 15, "#096B61", true), 10, 4));
+                        foreach (var i in g)
+                        {
+                            var old = adding ? original.Recorded(i) : null;
+                            if (old == null) rows.Children.Add(selected[i]);
+                            else rows.Children.Add(Bar(selected[i], WindowTag("已在快照 · 桌面 " + old.Number)));
+                        }
                     }
                     if (choices.Count == 0) rows.Children.Add(Text("未找到可保存的窗口。"));
                     var all = new CheckBox { Content = "全选", VerticalAlignment = VerticalAlignment.Center };
                     var count = Text("", 12, "#59737B");
                     count.Margin = new Thickness(12, 0, 10, 0);
                     selection.Content = new StackPanel { Orientation = Orientation.Horizontal, Children = { all, count } };
-                    BindSelection(selected.Values, all, count);
+                    BindSelection(adding ? selected.Values.Where(b => b.IsEnabled).ToList() : selected.Values, all, count);
 
                     var browsers = choices.Where(i => i.IsBrowser).ToArray();
                     if (browsers.Length > 0)
@@ -701,7 +759,18 @@ sealed partial class MainView : Window
                         setup.Children.Add(configure);
                     }
                     notice.Text = "";
-                    save.IsEnabled = selected.Values.Any(b => b.IsEnabled);
+                    if (adding)
+                    {
+                        void UpdateSave() => save.IsEnabled = selected.Values.Any(b => b.IsChecked == true);
+                        foreach (var box in selected.Values)
+                        {
+                            box.Checked += (_, _) => UpdateSave();
+                            box.Unchecked += (_, _) => UpdateSave();
+                        }
+                        UpdateSave();
+                        if (!selected.Values.Any(b => b.IsEnabled)) notice.Text = "没有可添加的新窗口。";
+                    }
+                    else save.IsEnabled = selected.Values.Any(b => b.IsEnabled);
                 }
                 catch (Exception ex)
                 {
@@ -728,7 +797,12 @@ sealed partial class MainView : Window
                     return;
                 }
 
-                if (store.List().Any(x => x.Id != snap.Id && string.Equals(x.Name, snap.Name, StringComparison.OrdinalIgnoreCase)))
+                if (adding && !(target.SelectedValue is int))
+                {
+                    Warn(dialog, "请选择目标桌面", "桌面列表已变化，请重新选择。");
+                    return;
+                }
+                if (!adding && store.List().Any(x => x.Id != snap.Id && string.Equals(x.Name, snap.Name, StringComparison.OrdinalIgnoreCase)))
                 {
                     Warn(dialog, "无法保存", "名称已经存在，请使用其他名称。");
                     return;
@@ -739,7 +813,7 @@ sealed partial class MainView : Window
                     "\n\n这些窗口只保存布局。继续保存吗？", "部分窗口没有网址", MessageBoxButton.OKCancel,
                     MessageBoxImage.Warning, MessageBoxResult.Cancel) != MessageBoxResult.OK)
                     return;
-                if (original != null && MessageBox.Show(dialog, Plan.Diff(original, snap.Items) + "\n\n移出仅影响记录。上一版连同原有截图仍会保留。", "确认覆盖「" + original.Name + "」", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+                if (!adding && original != null && MessageBox.Show(dialog, Plan.Diff(original, snap.Items) + "\n\n移出仅影响记录。上一版连同原有截图仍会保留。", "确认覆盖「" + original.Name + "」", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK)
                     return;
                 dialog.DialogResult = true;
             };
@@ -747,25 +821,34 @@ sealed partial class MainView : Window
                 return;
 
             var ownerHandle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            var images = capture.SelectedIndex != 2;
-            var full = capture.SelectedIndex == 0;
+            int destination = adding ? (int)target.SelectedValue : 0;
+            var images = !adding && capture.SelectedIndex != 2;
+            var full = !adding && capture.SelectedIndex == 0;
             progress.Text = images ? "正在保存桌面截图…" : "正在保存…";
             await Worker.Run(() =>
             {
-                var desktops = new Desktops();
-                if (original != null) desktops.Guard(original.Items.Select(i => i.Desktop));
-                desktops.Guard(snap.Items.Select(i => i.Desktop));
-                var active = desktops.Active;
-                if (full && desktops.Of(ownerHandle) != active)
-                    throw new Exception("当前桌面已切换，请重新保存");
-                var live = Native.Scan(desktops);
-                DesignFiles.Capture(live);
+                Guid active = Guid.Empty;
+                (List<Item> items, Guid[] ids) ReadLive()
+                {
+                    var desktops = new Desktops();
+                    if (original != null) desktops.Guard(original.Items.Select(i => i.Desktop));
+                    desktops.Guard(snap.Items.Select(i => i.Desktop));
+                    if (adding && desktops.LocalOnly && destination != desktops.LocalNumber)
+                        throw new Exception("兼容模式只能添加到当前桌面。");
+                    if (images) active = desktops.Active;
+                    if (full && desktops.Of(ownerHandle) != active)
+                        throw new Exception("当前桌面已切换，请重新保存");
+                    var windows = Native.Scan(desktops);
+                    DesignFiles.Capture(windows);
+                    return (windows, desktops.Ids);
+                }
+                var (live, ids) = (rescan ?? ReadLive)();
                 if (snap.Items.Any(x => x.HasUrls))
-                    BrowserTabs.Read(live.Where(v => snap.Items.Any(i => i.HasUrls && i.Same(v))));
+                    (readTabs ?? BrowserTabs.Read)(live.Where(v => snap.Items.Any(i => i.HasUrls && i.Same(v))), CancellationToken.None);
                 foreach (var i in snap.Items)
                 {
                     var match = live.FirstOrDefault(x => x.H == i.H && x.Pid == i.Pid && x.Same(i));
-                    if (match == null || match.Desktop != i.Desktop)
+                    if (match == null || match.Desktop != i.Desktop || i.WindowToken != null && match.WindowToken != i.WindowToken)
                         throw new Exception("窗口已发生变化，请重新采集。");
                     if (i.IsDesign && !DesignFiles.Unchanged(i, match))
                         throw new Exception(i.Label + " 文件或活动文档已变化，请重新检测。");
@@ -795,7 +878,9 @@ sealed partial class MainView : Window
                             Show();
                         }
                     }));
-                store.Save(snap);
+                if (adding)
+                    store.AddWindows(original, snap.Items, destination, ids.ElementAtOrDefault(destination - 1));
+                else store.Save(snap);
                 return true;
             });
             Refresh(snap.Id);

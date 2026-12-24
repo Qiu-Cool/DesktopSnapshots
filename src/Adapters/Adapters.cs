@@ -88,13 +88,18 @@ static class Adapters
             i.Type = kind;
             try
             {
-                i.Path = kind == "文件夹" ? Folder(i.H) : OfficeWindows.Resolve(i.H, kind,
-                    readPosition ? w => OfficeWindows.ReadPosition(i, w) : null);
+                // Word 正等待用户处理模态框时，避免同步调用文档接口阻塞其他恢复项。
+                i.WordBlocked = kind == "Word" && !Native.IsWindowEnabled(i.H);
+                if (!i.WordBlocked)
+                    i.Path = kind == "文件夹" ? Folder(i.H) : OfficeWindows.Resolve(i.H, kind,
+                        readPosition ? w => OfficeWindows.ReadPosition(i, w) : null);
             }
             catch
             {
             }
 
+            if (kind == "Word" && cls == "OpusApp" && !i.WordBlocked)
+                i.WordRecoveryName = WordRecovery.RecoveryName(i.Path, Native.Title(i.H));
             if (!Allowed(kind, i.Path))
             {
                 i.Type = "未识别";

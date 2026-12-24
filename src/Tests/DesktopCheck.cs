@@ -22,6 +22,26 @@ static class DesktopCheck
                !Desktops.Ordinary(new Guid("C2DDEA68-66F2-4CF9-8264-1BFD00FBBBAC")), "排除固定在所有桌面的窗口");
         var a = Guid.NewGuid();
         var b = Guid.NewGuid();
+        int moves = 0, waits = 0;
+        Desktops.ConfirmMove(b, () => waits >= 2 ? b : a, () => moves++, () => false, default, _ => waits++);
+        assert(moves == 1 && waits == 2, "归属延迟时等回读，不重复移动");
+        moves = 0;
+        Desktops.ConfirmMove(b, () => moves == 2 ? b : a, () => moves++, () => true, default, _ => { });
+        assert(moves == 2, "第一次无效时核验后再移动一次");
+        foreach (var mode in new[] { "取消", "换窗", "持续失败" })
+        {
+            using var stop = new System.Threading.CancellationTokenSource();
+            moves = 0;
+            bool failed = false;
+            try
+            {
+                Desktops.ConfirmMove(b, () => a, () => moves++, () => mode != "换窗", stop.Token,
+                    _ => { if (mode == "取消") stop.Cancel(); });
+            }
+            catch (OperationCanceledException) { failed = mode == "取消"; }
+            catch (Exception e) { failed = e.Message.Contains(mode == "换窗" ? "已变化" : "目标桌面"); }
+            assert(failed && moves == (mode == "持续失败" ? 2 : 1), "归位停止条件 " + mode);
+        }
         assert(Desktops.Valid(new[] { a, b }, 2, b), "桌面清单");
         assert(!Desktops.Valid(new[] { a, a }, 2, a) &&
                !Desktops.Valid(new[] { Guid.Empty, b }, 2, b) &&

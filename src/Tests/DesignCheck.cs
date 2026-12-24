@@ -102,21 +102,60 @@ static class DesignCheck
         Reject(() => store2.RemoveWindow(snap, right), "过期写入");
         Snapshot Read() => new Store(Path.Combine(dir, "移除")).List().Single();
         var after = Read();
-        check(after.Items.Count == 2 && after.Items.Single(i => i.Same(left)).Z == 1 && store2.RemovalBackup(after)?.Items.Count == 3 &&
+        check(after.Items.Count == 2 && after.Items.Single(i => i.Same(left)).Z == 1 && store2.EditBackup(after)?.Items.Count == 3 &&
             new Store(Path.Combine(dir, "移除")).Settings.Startup == snap.Id, "移除同应用单行及启动授权");
         store2.RemoveWindow(after, after.Items.Last());
         var one = Read();
         check(one.Groups.Count() == 1 && one.Images.Single().Desktop == desktop, "空分组及截图");
         Reject(() => store2.RemoveWindow(one, one.Items.Single()), "不允许移空");
         store2.Rename(one, "新名称");
-        store2.UndoRemoval(one);
+        store2.UndoEdit(one);
         var undone = Read();
         check(undone.Items.Count == 2 && undone.Images.Count == 2 && undone.Saved == one.Saved &&
-            undone.Name == "新名称" && store2.RemovalBackup(undone) == null, "还原后保留新名称及时间，撤销只限一次");
-        Reject(() => store2.UndoRemoval(undone), "禁止重复还原");
+            undone.Name == "新名称" && store2.EditBackup(undone) == null, "还原后保留新名称及时间，撤销只限一次");
+        Reject(() => store2.UndoEdit(undone), "禁止重复还原");
         store2.RemoveWindow(undone, undone.Items.Last());
         store2.Save(Read());
-        check(store2.HasBackup(one.Id) && store2.RemovalBackup(Read()) == null, "普通覆盖不显示移除撤销");
+        check(store2.HasBackup(one.Id) && store2.EditBackup(Read()) == null, "普通覆盖不显示移除撤销");
+
+        var before = Read();
+        var word = New(@"D:\新报告.docx");
+        word.Type = "Word";
+        word.WordPage = 32;
+        word.WindowToken = "文档";
+        var web = New("chrome");
+        web.Urls = new[] { "https://example.org/" };
+        web.WindowToken = "浏览器";
+        web.Z = 3;
+        var additions = new List<Item> { web, word };
+        store2.AddWindows(before, additions, 2, desktop);
+        var added = Read();
+        check(added.Items.Count == 3 && added.Groups.Count() == 2 && added.Items[0].Desktop == desktop &&
+            added.Items[1].Number == 2 && added.Items[1].Desktop != desktop && added.Items[1].WordPage == 32 &&
+            added.Items[2].Desktop == added.Items[1].Desktop && added.Items[2].Urls.SequenceEqual(web.Urls) &&
+            added.Saved == before.Saved && added.Images.Single().Image.SequenceEqual(before.Images.Single().Image) &&
+            word.Number == 1 && word.Desktop == desktop && added.AddedCount == 2 &&
+            new Store(Path.Combine(dir, "移除")).Settings.Startup == before.Id, "批量追加至空组、桌面重排及启动目标");
+        Reject(() => store2.AddWindows(before, additions, 2, desktop), "拒绝过期追加");
+        Reject(() => store2.AddWindows(added, additions, 1, desktop), "拒绝同窗重复添加");
+        Reject(() => store2.AddWindows(added, new() { New("WeChatAppEx") }, 1, desktop), "拒绝子窗口");
+        Reject(() => store2.AddWindows(added, new() { New("测试") }, 3, Guid.Empty), "拒绝消失的目标桌面");
+        var mapped = Read();
+        var newFirst = Guid.NewGuid();
+        Restore.Remap(mapped, new[] { newFirst, desktop });
+        check(mapped.Items[0].Desktop == newFirst && mapped.Items.Skip(1).All(i => i.Desktop == desktop),
+            "重排后按目标序号归组");
+        store2.Rename(added, "已追加");
+        store2.UndoEdit(added);
+        var reverted = Read();
+        check(reverted.Name == "已追加" && reverted.Items.Count == 1 && reverted.DesktopCount == before.DesktopCount &&
+            reverted.AddedCount == 0 && store2.EditBackup(reverted) == null, "重开后撤销整批添加");
+        store2.AddWindows(reverted, additions, 1, Guid.NewGuid());
+        var combined = Read();
+        check(combined.Groups.Count() == 1 && combined.Items.All(i => i.Desktop == desktop) &&
+            combined.Items.Select(i => i.Z).SequenceEqual(new[] { 1, 2, 3 }), "加入已有组保持原层序");
+        store2.RemoveWindow(combined, combined.Items[1]);
+        check(store2.EditBackup(Read())?.Items.Count == 3 && Read().AddedCount == 0, "追加后单行移除只回退一步");
 
         var root = Path.Combine(dir, "浏览器");
         var profile = Directory.CreateDirectory(Path.Combine(root, "Default", "360UID示例_V8")).FullName;

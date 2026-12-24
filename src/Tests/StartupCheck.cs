@@ -126,6 +126,89 @@ static class StartupCheck
         await test;
     }
 
+    static async Task CheckAppend(MainView view, Snapshot original, string path)
+    {
+        var ids = new[] { original.Items[0].Desktop, Guid.NewGuid() };
+        List<Item> Windows() => new() {
+            new Item { Type = "示例", Path = "演示", WindowToken = "原窗", Number = 1, Desktop = ids[0] },
+            new Item { Type = "Word", Path = @"D:\周报.docx", H = (IntPtr)2, WindowToken = "文档", Number = 1,
+                Desktop = ids[0], Normal = original.Items[0].Normal, WordPage = 8, Mode = "最大化" },
+            new Item { Type = "应用", Path = "chrome", H = (IntPtr)3, WindowToken = "网页甲", Number = 1,
+                Desktop = ids[0], Normal = original.Items[0].Normal, PickerTitle = "项目进度" },
+            new Item { Type = "应用", Path = "chrome", H = (IntPtr)4, WindowToken = "网页乙", Number = 2,
+                Desktop = ids[1], Normal = original.Items[0].Normal, PickerTitle = "参考资料" }
+        };
+        Button ButtonOf(Window window, string text) => Find<Button>(window).Single(b => b.Content as string == text);
+        void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(ButtonOf(view, "＋ 添加窗口").IsVisible, "未显示添加入口");
+        foreach (string mode in new[] { "取消", "换窗", "保存" })
+        {
+            async Task Choose()
+            {
+                await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+                var dialog = view.OwnedWindows.Cast<Window>().Single();
+                try
+                {
+                    var retry = ButtonOf(dialog, "重新检测");
+                    var save = ButtonOf(dialog, "确认添加");
+                    async Task Ready()
+                    {
+                        for (int i = 0; !retry.IsEnabled && i < 200; i++) await Task.Delay(15);
+                        await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+                        Check(retry.IsEnabled, "检测超时");
+                    }
+                    await Ready();
+                    var target = Find<ComboBox>(dialog).Single();
+                    var rows = Find<CheckBox>(dialog).Where(b => b.Content is DockPanel).ToArray();
+                    Check((int)target.SelectedValue == 1 && target.Items.Count == 2 && !save.IsEnabled &&
+                        rows.Length == 4 && !rows[0].IsEnabled && rows.All(b => b.IsChecked == false), "目标默认值、重复窗或初选状态");
+                    target.SelectedValue = 2;
+                    rows[1].IsChecked = rows[2].IsChecked = true;
+                    Click(retry);
+                    await Ready();
+                    Check(save.IsEnabled && (int)target.SelectedValue == 2 &&
+                        Find<CheckBox>(dialog).Count(b => b.IsChecked == true) == 2, "重测未保留目标及选择");
+                    Capture((FrameworkElement)dialog.Content, Path.Combine(path, "添加窗口.png"));
+                    Click(mode == "取消" ? ButtonOf(dialog, "取消") : save);
+                }
+                finally { if (dialog.IsVisible) dialog.Close(); }
+                if (mode != "换窗") return;
+                for (int n = 0; n < 250 && view.OwnedWindows.Count == 0; n++) await Task.Delay(15);
+                await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+                var popup = view.OwnedWindows.Cast<Window>().Single();
+                bool warned = Find<TextBlock>(popup).Any(t => t.Text.Contains("窗口已发生变化"));
+                popup.Close();
+                Check(warned, "未拦截换窗");
+            }
+            var choose = Choose();
+            await view.Edit(original, _ => (Windows(), false, 2), (windows, _) =>
+            {
+                foreach (var item in windows) item.Urls = new[] { "https://example.org/" + item.H };
+            }, 1, () =>
+            {
+                var live = Windows();
+                live[1].WordPage = 12;
+                if (mode == "换窗") live[1].WindowToken = "另一窗口";
+                return (live, ids);
+            });
+            await choose;
+            var disk = new Store(path).List().Single();
+            if (mode != "保存") Check(disk.Revision == original.Revision, "取消或换窗后误写");
+            else Check(disk.Items.Count == 4 && disk.Items[2].WordPage == 12 && disk.Items[2].Mode == "最大化" &&
+                disk.Items[3].Urls.Single() == "https://example.org/3" &&
+                disk.Items.Skip(2).All(i => i.Number == 2 && i.Desktop == ids[1]), "批量添加错误");
+        }
+        view.Refresh(original.Id);
+        var undo = ButtonOf(view, "还原上一版");
+        for (int i = 0; !undo.IsVisible && i < 200; i++) await Task.Delay(15);
+        await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+        Check(undo.IsVisible && Find<Button>(view).Count(b => b.Content as string == "＋ 添加窗口") == 2, "新增桌面及还原入口");
+        Capture(view.Surface, Path.Combine(path, "添加后.png"));
+        Click(undo);
+        for (int i = 0; !view.StartupSelector.IsEnabled && i < 200; i++) await Task.Delay(15);
+        Check(new Store(path).List().Single().Items.Count == 2, "撤销整批添加失败");
+    }
+
     // 独立回环端口模拟真实占用。资源管理器调用只记次数，绝不打开桌面窗口。
     static async Task CheckBusyPort(MainView view, string path)
     {
@@ -391,12 +474,54 @@ static class StartupCheck
             $"15 行，截图 {sample.Images.Count} 张，点击到布局完成：移除 {removeMs} 毫秒，还原 {undoMs} 毫秒，关闭前 3 次写入完成。");
     }
 
+    // 与 Program.Main 保持相同顺序，先构造主窗再运行消息循环。全程不显示窗口。
+    public static void ColdEdit(Store store, Snapshot sample)
+    {
+        var other = new Snapshot { Name = "切换目标", Items = { sample.Items[0] } };
+        store.Save(other);
+        var last = sample.Items.Last();
+        store.RemoveWindow(sample, last);
+        var removed = store.List().Single(s => s.Id == sample.Id);
+        void Verify(string mode)
+        {
+            var view = new MainView(store);
+            var loaded = view.EditBackupLoaded;
+            Check(view.SelectedId == sample.Id, "启动时未选中编辑记录");
+            if (mode == "切换") view.Refresh(other.Id);
+            var size = new Size(1100, 790);
+            view.Surface.Measure(size);
+            view.Surface.Arrange(new Rect(size));
+            var undo = Find<Button>(view.Surface).Single(b => b.Content as string == "还原上一版");
+            if (mode == "关闭") view.Close();
+            var frame = new DispatcherFrame();
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timer.Tick += (_, _) => frame.Continue = false;
+            timer.Start();
+            _ = loaded.ContinueWith(_ => frame.Continue = false, TaskScheduler.Default);
+            try { Dispatcher.PushFrame(frame); }
+            finally { timer.Stop(); }
+            Check(loaded.IsCompleted, mode + "读取上一版超时");
+            loaded.GetAwaiter().GetResult();
+            Check(undo.Visibility == (mode == "移除" || mode == "添加" ? Visibility.Visible : Visibility.Collapsed),
+                mode + "后还原入口不符");
+            if (mode != "关闭") view.Close();
+        }
+        Verify("移除");
+        store.AddWindows(removed, new List<Item> { last }, last.Number, last.Desktop);
+        Verify("添加");
+        Verify("切换");
+        Verify("关闭");
+        File.WriteAllBytes(store.BackupOf(sample.Id), new byte[] { 2 });
+        Verify("坏备份");
+        Check(store.List().Single(s => s.Id == sample.Id).Items.Count == sample.Items.Count, "主快照受损");
+    }
+
     public static string Run(string root)
     {
         var path = Path.Combine(root, "启动" + Guid.NewGuid().ToString("N"));
         var store = new Store(path);
         var snap = new Snapshot { Name = "季度汇报", Items = { new Item { Desktop = Guid.NewGuid(),
-            Number = 1, Type = "示例", Path = "演示", Normal = new System.Drawing.Rectangle(0, 0, 400, 300) } } };
+            Number = 1, Type = "示例", Path = "演示", WindowToken = "原窗", Normal = new System.Drawing.Rectangle(0, 0, 400, 300) } } };
         snap.Items.Add(new Item { Desktop = snap.Items.First().Desktop, Number = 1, Z = 1, Type = "应用",
             Path = "Photoshop", Normal = snap.Items.First().Normal, Files = new[] { @"D:\甲.psd" } });
         store.Save(snap);
@@ -478,6 +603,8 @@ static class StartupCheck
                         result += "，Codex 已打开单独提示，黄框只重试失败项";
                         await CheckEdit(view, null, path);
                         await CheckEdit(view, snap, path);
+                        await CheckAppend(view, snap, path);
+                        result += "，指定桌面添加、原窗禁选、换窗拦截、重测保留选择、取消、重开及整批撤销通过";
                         await CheckBusyPort(view, path);
                         result += "，选中目录后端口冲突无弹窗、二次定位、自动重试、跨周期单次监听与关闭释放通过";
                         await CheckActions(view, path);
